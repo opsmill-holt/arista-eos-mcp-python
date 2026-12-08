@@ -1,0 +1,18 @@
+name: eos-mcp-two-node
+mgmt:
+  network: eos-mcp-two-node-mgmt
+  ipv4-subnet: 172.30.29.0/24
+topology:
+  defaults:
+    kind: arista_ceos
+    image: registry.opsmill.io/external/ceos-image:4.29.0.2F
+    image-pull-policy: Never
+  nodes:
+    eos1:
+      mgmt-ipv4: 172.30.29.11
+      startup-config: eos1.cfg
+    eos2:
+      mgmt-ipv4: 172.30.29.12
+      startup-config: eos2.cfg
+  links:
+    - endpoints: ["eos1:eth1", "eos2:eth1"]

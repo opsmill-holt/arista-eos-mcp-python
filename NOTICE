@@ -1,0 +1,5 @@
+This Python implementation is based on Arista Networks' EOS MCP Server,
+licensed under the Apache License, Version 2.0.
+
+Upstream source and compatibility baseline:
+https://github.com/aristanetworks/eos-mcp-server/tree/a86ba4568d171a16df7798e2ca3e5c8fdfddfa75

@@ -1,0 +1,13 @@
+all:
+  vars:
+    ansible_network_os: eos
+    ansible_user: admin
+    mcp_password_env: EOS_MCP_LAB_PASSWORD
+    mcp_validate_certs: false
+  children:
+    switches:
+      hosts:
+        eos1:
+          ansible_host: 172.30.29.11
+        eos2:
+          ansible_host: 172.30.29.12
