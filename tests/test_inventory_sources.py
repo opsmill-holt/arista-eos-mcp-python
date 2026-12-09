@@ -6,9 +6,11 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from nornir_eos_eapi import CONNECTION_NAME
 
 from eos_mcp.cli import main
 from eos_mcp.config import AppError, RemoteInventory, load_config
+from eos_mcp.inventory import device_policy
 from eos_mcp.inventory_sources import load_inventory
 from eos_mcp.runtime import Runtime
 
@@ -176,7 +178,11 @@ defaultConnection:
     inventory = load_inventory(config.inventory)
     runtime = Runtime(config, inventory)
     assert inventory.schema_kind == "infrahub"
-    assert inventory.devices["leaf2"].endpoint == "192.0.2.2"
+    assert runtime.nornir.inventory is inventory.native
+    leaf2 = inventory.native.hosts["leaf2"]
+    assert leaf2.data["InfrahubNode"] is records[1]
+    assert device_policy(leaf2).endpoint == "192.0.2.2"
+    assert leaf2.get_connection_parameters(CONNECTION_NAME).hostname == "192.0.2.2"
     error_details = runtime.preview("Core switches", "read").error
     assert error_details is not None and error_details.code == "policy_denied"
     assert runtime.preview("leaf1", "read").allowed is True

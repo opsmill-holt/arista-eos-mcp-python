@@ -1,4 +1,4 @@
-"""Load external Nornir inventories and adapt them to the EOS inventory model."""
+"""Load external Nornir inventories and prepare their hosts for EOS."""
 
 import asyncio
 import os
@@ -11,14 +11,12 @@ from typing import Any
 
 from nornir.core.configuration import Config as NornirConfig
 from nornir.core.configuration import InventoryConfig
-from nornir.core.inventory import Defaults, Host
-from nornir.core.inventory import Group as NornirGroup
-from nornir.core.inventory import Inventory as NornirInventory
+from nornir.core.inventory import Defaults, Group, Host, Inventory
 from nornir.core.plugins.inventory import InventoryPluginRegister
 from nornir.init_nornir import aload_inventory
 
 from .config import AppError, RemoteInventory
-from .inventory import Group, Inventory, InventoryVariables, Vars, build_inventory, parse_inventory
+from .inventory import EosInventory, InventoryVariables, Vars, parse_inventory, prepare_inventory
 
 PLUGIN_GROUP = "nornir.plugins.inventory"
 EOS_PLATFORMS = {"eos", "arista_eos", "arista-eos", "arista eos", "ceos", "veos"}
@@ -43,13 +41,13 @@ class NetBoxSource:
         if token.startswith("nbt_"):
             self.plugin.session.headers["Authorization"] = f"Bearer {token}"
 
-    def load(self) -> NornirInventory:
+    def load(self) -> Inventory:
         """Fetch the NetBox inventory and close the HTTP session."""
         with self.plugin.session:
             return self.plugin.load()
 
 
-def load_inventory(source: str | RemoteInventory | None) -> Inventory:
+def load_inventory(source: str | RemoteInventory | None) -> EosInventory:
     """Load a local YAML inventory or fetch a remote Nornir inventory."""
     if isinstance(source, str):
         return parse_inventory(Path(source))
@@ -60,7 +58,7 @@ def load_inventory(source: str | RemoteInventory | None) -> Inventory:
     return asyncio.run(load_remote_inventory(source))
 
 
-async def load_remote_inventory(source: RemoteInventory) -> Inventory:
+async def load_remote_inventory(source: RemoteInventory) -> EosInventory:
     """Resolve credentials and load the configured Nornir inventory plugin."""
     installed = list(entry_points(group=PLUGIN_GROUP, name=source.plugin))
     if len(installed) != 1:
@@ -108,37 +106,18 @@ async def load_remote_inventory(source: RemoteInventory) -> Inventory:
             "inventory_source_load_failed",
             f"{source.plugin} could not load inventory ({type(error).__name__}). Check the source settings and API access.",
         ) from None
-    return adapt(inventory, source)
-
-
-def adapt(inventory: NornirInventory, source: RemoteInventory) -> Inventory:
-    """Map Nornir hosts, groups, and defaults into the EOS inventory."""
-    groups = {
-        name: Group(variables=element_vars(group)) for name, group in inventory.groups.items()
-    }
-    for name, group in inventory.groups.items():
+    for name in (*inventory.groups, *inventory.hosts):
         check_name(name)
-        for parent in group.groups:
-            find_group(groups, parent.name).children.add(name)
 
-    hosts = {}
-    for name, host in inventory.hosts.items():
-        check_name(name)
-        hosts[name] = element_vars(host, skip_null_data=source.source == "netbox")
-        if source.source == "infrahub":
-            hosts[name].update(infrahub_vars(host, source))
-        for group in host.groups:
-            find_group(groups, group.name).hosts.add(name)
-    return build_inventory(None, source.source, element_vars(inventory.defaults), hosts, groups)
+    def variables_for(element: Defaults | Host) -> Vars:
+        """Read source-specific EOS variables without changing native attributes."""
+        is_device = isinstance(element, Host) and not isinstance(element, Group)
+        variables = element_vars(element, skip_null_data=is_device and source.source == "netbox")
+        if is_device and source.source == "infrahub":
+            variables.update(infrahub_vars(element, source))
+        return variables
 
-
-def find_group(groups: dict[str, Group], name: str) -> Group:
-    """Resolve a referenced group or report a broken inventory link."""
-    if name not in groups:
-        raise AppError(
-            "inventory_group_child_missing", "Nornir inventory references a missing group"
-        )
-    return groups[name]
+    return prepare_inventory(inventory, None, source.source, variables_for)
 
 
 def check_name(name: str) -> None:
@@ -154,12 +133,11 @@ def check_name(name: str) -> None:
         )
 
 
-def element_vars(element: Defaults | Host | NornirGroup, *, skip_null_data: bool = False) -> Vars:
-    # Read each element's own attributes before the shared inventory resolver applies inheritance.
+def element_vars(element: Defaults | Host, *, skip_null_data: bool = False) -> Vars:
     """Extract an inventory element's local connection and policy values."""
     variables = {}
     for native, compatible in NATIVE_KEYS.items():
-        value = object.__getattribute__(element, native)
+        value = object.__getattribute__(element, native)  # Bypass native inheritance here.
         if value is not None:
             variables[compatible] = normalize_native(native, value)
     data = element.data

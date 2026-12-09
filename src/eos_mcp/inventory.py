@@ -3,12 +3,13 @@
 import os
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
-from nornir.core.inventory import ConnectionOptions, Host
-from nornir_eos_eapi import CONNECTION_NAME, EapiOptions
+from nornir.core.inventory import ConnectionOptions, Defaults, Group, Groups, Host, Hosts, Inventory
+from nornir_eos_eapi import EapiOptions
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
 from .config import AppError, Config, NonEmpty, load_yaml
@@ -23,6 +24,7 @@ from .models import (
 )
 
 type Vars = dict[str, Any]
+DEVICE_POLICY = "arista_eos_mcp.policy"
 
 
 class InventoryVariables(BaseModel):
@@ -61,12 +63,6 @@ class InventoryVariables(BaseModel):
         return value
 
 
-class Group(BaseModel):
-    variables: Vars = Field(default_factory=dict, repr=False, exclude=True)
-    hosts: set[str] = Field(default_factory=set)
-    children: set[str] = Field(default_factory=set)
-
-
 class Device(BaseModel):
     model_config = ConfigDict(frozen=True)
     name: str
@@ -75,7 +71,6 @@ class Device(BaseModel):
     read_allowed: bool
     diagnostics_allowed: bool
     packet_capture_allowed: bool
-    groups: tuple[str, ...]
     variables: InventoryVariables = Field(repr=False, exclude=True)
 
     def allowed(self, operation: Operation) -> bool:
@@ -88,7 +83,7 @@ class Device(BaseModel):
             case "packet_capture":
                 return self.packet_capture_allowed
 
-    def view(self) -> HostView:
+    def view(self, groups: list[str]) -> HostView:
         """Project the host into a client-safe inventory record."""
         return HostView(
             inventory_hostname=self.name,
@@ -100,60 +95,80 @@ class Device(BaseModel):
             ineligibility_reasons=[]
             if self.eligible
             else ["host is not explicitly marked as EOS eligible"],
-            group_memberships=list(self.groups),
+            group_memberships=groups,
         )
 
 
-class Inventory(BaseModel):
-    model_config = ConfigDict(frozen=True)
-    path: Path | None
-    schema_kind: InventorySchema
-    devices: dict[str, Device]
-    groups: dict[str, Group]
+class EosInventory:
+    """Expose EOS source metadata and client views over one Nornir inventory."""
 
-    def target(self, name: str) -> tuple[TargetType, list[Device]]:
-        """Expand an inventory host or group to its ordered devices."""
-        if name in self.devices:
-            return "host", [self.devices[name]]
-        if name not in self.groups:
+    def __init__(self, native: Inventory, path: Path | None, schema_kind: InventorySchema):
+        """Associate the canonical inventory with its source metadata."""
+        self.native = native
+        self.path = path
+        self.schema_kind = schema_kind
+
+    def target(self, name: str) -> tuple[TargetType, list[Host]]:
+        """Expand a host, native group, or the MCP all-hosts target."""
+        if name in self.native.hosts:
+            return "host", [self.native.hosts[name]]
+        if name == "all":
+            return "group", [self.native.hosts[host] for host in sorted(self.native.hosts)]
+        if name not in self.native.groups:
             raise AppError("target_not_found", f"Unknown inventory target {name}")
-        return "group", [self.devices[host] for host in sorted(self.groups[name].hosts)]
+        return "group", sorted(self.native.children_of_group(name), key=lambda host: host.name)
 
     def view(self, include_ineligible: bool = False) -> InventoryView:
         """Build a sanitized view of hosts and groups for clients."""
+        members: dict[str, list[Host]] = defaultdict(list)
+        hosts = []
+        for name in sorted(self.native.hosts, key=inventory_order):
+            host = self.native.hosts[name]
+            memberships = sorted(group.name for group in host.extended_groups())
+            for group_name in memberships:
+                members[group_name].append(host)
+            device = device_policy(host)
+            if device.eligible or include_ineligible:
+                hosts.append(device.view(memberships))
+
+        children: dict[str, list[str]] = defaultdict(list)
+        for group in self.native.groups.values():
+            for parent in group.groups:
+                children[parent.name].append(group.name)
+        children["all"] = list(self.native.groups.keys() - {"all"})
+        members["all"] = list(self.native.hosts.values())
         groups = []
-        for name, group in self.groups.items():
-            eligible = sum(self.devices[host].eligible for host in group.hosts)
+        for name in sorted(self.native.groups.keys() | {"all"}, key=inventory_order):
+            eligible = sum(device_policy(host).eligible for host in members[name])
             groups.append(
                 GroupView(
                     name=name,
                     actionable=eligible > 0,
                     eligible_host_count=eligible,
-                    ineligible_host_count=len(group.hosts) - eligible,
-                    resolved_hosts=sorted(group.hosts),
-                    children=sorted(group.children),
+                    ineligible_host_count=len(members[name]) - eligible,
+                    resolved_hosts=sorted(host.name for host in members[name]),
+                    children=sorted(children[name]),
                 )
             )
-        return InventoryView(
-            hosts=[
-                device.view()
-                for device in self.devices.values()
-                if device.eligible or include_ineligible
-            ],
-            groups=groups,
-        )
+        return InventoryView(hosts=hosts, groups=groups)
 
     def summary(self) -> InventorySummary:
         """Return source information and host and group totals."""
+        devices = [device_policy(host) for host in self.native.hosts.values()]
         return InventorySummary(
             path=str(self.path) if self.path is not None else None,
             basename=self.path.name if self.path is not None else None,
             schema_kind=self.schema_kind,
-            total_hosts=len(self.devices),
-            total_groups=len(self.groups),
-            eos_eligible_hosts=sum(host.eligible for host in self.devices.values()),
-            read_allowed_hosts=sum(host.read_allowed for host in self.devices.values()),
+            total_hosts=len(devices),
+            total_groups=len(self.native.groups.keys() | {"all"}),
+            eos_eligible_hosts=sum(host.eligible for host in devices),
+            read_allowed_hosts=sum(host.read_allowed for host in devices),
         )
+
+
+def device_policy(host: Host) -> Device:
+    """Retrieve the validated EOS policy attached to a native host by the loader."""
+    return cast(Device, host.data[DEVICE_POLICY])
 
 
 def mapping(value: object, path: str, code: str) -> Vars:
@@ -185,11 +200,10 @@ def safe_name(name: str, path: str) -> None:
         raise AppError("inventory_name_invalid", f"Invalid inventory name at {path}", path=path)
 
 
-def parse_inventory(path: Path) -> Inventory:
-    """Normalize a canonical or simplified YAML inventory."""
+def parse_inventory(path: Path) -> EosInventory:
+    """Load canonical or simplified YAML into native Nornir inventory objects."""
     root = mapping(load_yaml(path, "inventory"), "inventory", "inventory_invalid_root")
-    hosts: dict[str, Vars] = {}
-    groups: dict[str, Group] = {}
+    hosts, groups, defaults = Hosts(), Groups(), Defaults()
     if "all" in root:
         canonical = True
         check_keys(root, {"all"}, "inventory", "inventory_structural_key_invalid")
@@ -221,14 +235,19 @@ def parse_inventory(path: Path) -> Inventory:
                         f"Duplicate host definition: {host}",
                         path=host,
                     )
-                hosts.setdefault(host, supplied)
+                if host not in hosts:
+                    hosts[host] = Host(host, defaults=defaults, data=supplied.copy())
             for child, child_node in children.items():
                 walk(child, {} if child_node is None else child_node)
             if not top:
-                group = groups.setdefault(name, Group())
-                group.variables.update(variables)
-                group.hosts.update(members)
-                group.children.update(children)
+                if name not in groups:
+                    groups[name] = Group(name, defaults=defaults)
+                group = groups[name]
+                group.data.update(variables)
+                for host in members:
+                    hosts[host].groups.add(group)
+                for child in children:
+                    groups[child].groups.add(group)
             visiting.remove(id(node))
             return variables
 
@@ -252,59 +271,56 @@ def parse_inventory(path: Path) -> Inventory:
             root.get("hosts", {}), "hosts", "inventory_hosts_invalid"
         ).items():
             safe_name(host, host)
-            hosts[host] = mapping(data, host, "inventory_host_invalid")
-        for name, data in mapping(
-            root.get("groups", {}), "groups", "inventory_groups_invalid"
-        ).items():
+            variables = mapping(data, host, "inventory_host_invalid")
+            hosts[host] = Host(host, defaults=defaults, data=variables.copy())
+        definitions = mapping(root.get("groups", {}), "groups", "inventory_groups_invalid")
+        for name in definitions:
             safe_name(name, name)
             if name == "all":
                 raise AppError(
                     "inventory_group_reserved", "Simplified inventory may not define groups.all"
                 )
+            groups[name] = Group(name, defaults=defaults)
+        for name, data in definitions.items():
             node = mapping(data, name, "inventory_group_invalid")
             check_keys(
                 node, {"hosts", "children", "vars"}, name, "inventory_group_structural_key_invalid"
             )
-            groups[name] = Group(
-                variables=mapping(node.get("vars", {}), f"{name}.vars", "inventory_vars_invalid"),
-                hosts=names(node.get("hosts", []), f"{name}.hosts"),
-                children=names(node.get("children", []), f"{name}.children"),
-            )
+            group = groups[name]
+            group.data = mapping(node.get("vars", {}), f"{name}.vars", "inventory_vars_invalid")
+            for host in sorted(names(node.get("hosts", []), f"{name}.hosts")):
+                if host not in hosts:
+                    raise AppError(
+                        "inventory_group_host_missing", f"Unknown host in {name}: {host}"
+                    )
+                hosts[host].groups.add(group)
+            for child in sorted(names(node.get("children", []), f"{name}.children")):
+                if child not in groups:
+                    raise AppError(
+                        "inventory_group_child_missing", f"Unknown child group in {name}: {child}"
+                    )
+                groups[child].groups.add(group)
 
+    defaults.data = global_vars
     schema = "canonical-ansible-yaml" if canonical else "simplified-yaml"
-    return build_inventory(path, schema, global_vars, hosts, groups)
+    inventory = Inventory(hosts=hosts, groups=groups, defaults=defaults)
+    return prepare_inventory(inventory, path, schema, local_vars)
 
 
-def build_inventory(
-    path: Path | None,
-    schema: InventorySchema,
-    global_vars: Vars,
-    hosts: dict[str, Vars],
-    groups: dict[str, Group],
-) -> Inventory:
-    """Resolve memberships and inheritance, then calculate device permissions."""
-    if collisions := hosts.keys() & (groups.keys() | {"all"}):
-        raise AppError(
-            "inventory_name_collision", f"Host/group name collision: {sorted(collisions)[0]}"
-        )
-    for path_label, variables in [
-        ("vars", global_vars),
-        *((f"hosts.{name}", data) for name, data in hosts.items()),
-        *((f"groups.{name}.vars", group.variables) for name, group in groups.items()),
-    ]:
-        validate_vars(variables, path_label, schema != "simplified-yaml")
-    parents: dict[str, set[str]] = {name: set() for name in groups}
-    for name, group in groups.items():
-        if unknown := group.hosts - hosts.keys():
+def local_vars(element: Defaults | Host) -> Vars:
+    """Read the local variables stored on a YAML inventory element."""
+    return element.data
+
+
+def group_depths(inventory: Inventory) -> dict[str, int]:
+    """Validate native group links and calculate the maximum depth of each group."""
+    groups = inventory.groups
+    for element in (*groups.values(), *inventory.hosts.values()):
+        if any(groups.get(parent.name) is not parent for parent in element.groups):
             raise AppError(
-                "inventory_group_host_missing", f"Unknown host in {name}: {sorted(unknown)[0]}"
+                "inventory_group_child_missing", "Nornir inventory references a missing group"
             )
-        for child in group.children:
-            if child not in groups:
-                raise AppError(
-                    "inventory_group_child_missing", f"Unknown child group in {name}: {child}"
-                )
-            parents[child].add(name)
+    parents = {name: [parent.name for parent in group.groups] for name, group in groups.items()}
     try:
         ordered = tuple(TopologicalSorter(parents).static_order())
     except CycleError as error:
@@ -312,29 +328,48 @@ def build_inventory(
     depths: dict[str, int] = {}
     for name in ordered:
         depths[name] = max((depths[parent] for parent in parents[name]), default=0) + 1
-    for name in reversed(ordered):
-        for parent in parents[name]:
-            groups[parent].hosts.update(groups[name].hosts)
-    membership: dict[str, list[str]] = defaultdict(list)
-    for name in sorted(groups):
-        for host in groups[name].hosts:
-            membership[host].append(name)
-    devices = {}
-    for host in sorted(hosts, key=inventory_order):
+    return depths
+
+
+def prepare_inventory(
+    inventory: Inventory,
+    path: Path | None,
+    schema: InventorySchema,
+    variables_for: Callable[[Defaults | Host], Vars],
+) -> EosInventory:
+    """Validate EOS inheritance and attach effective policy to each native host."""
+    if collisions := inventory.hosts.keys() & (inventory.groups.keys() | {"all"}):
+        raise AppError(
+            "inventory_name_collision", f"Host/group name collision: {sorted(collisions)[0]}"
+        )
+    depths = group_depths(inventory)
+    global_vars = variables_for(inventory.defaults)
+    group_vars = {name: variables_for(group) for name, group in inventory.groups.items()}
+    host_vars = {name: variables_for(host) for name, host in inventory.hosts.items()}
+    for path_label, variables in [
+        ("vars", global_vars),
+        *((f"hosts.{name}", data) for name, data in host_vars.items()),
+        *((f"groups.{name}.vars", data) for name, data in group_vars.items()),
+    ]:
+        validate_vars(variables, path_label, schema != "simplified-yaml")
+    for name in sorted(inventory.hosts, key=inventory_order):
+        host = inventory.hosts[name]
         inherited = dict(global_vars)
         values_at_depth: dict[tuple[int, str], object] = {}
-        for group_name in sorted(membership[host], key=depths.__getitem__):
+        # EOS compatibility requires depth precedence and detects equal-depth conflicts.
+        membership = (group.name for group in host.extended_groups())
+        for group_name in sorted(membership, key=lambda group: (depths[group], group)):
             depth = depths[group_name]
-            for key, value in groups[group_name].variables.items():
+            for key, value in group_vars[group_name].items():
                 previous = values_at_depth.setdefault((depth, key), value)
                 if previous != value or type(previous) is not type(value):
                     raise AppError(
                         "inventory_same_level_conflict",
-                        f"{host} inherits conflicting values for {key} at group depth {depth}",
-                        path=host,
+                        f"{name} inherits conflicting values for {key} at group depth {depth}",
+                        path=name,
                     )
                 inherited[key] = value
-        inherited.update(hosts[host])
+        inherited.update(host_vars[name])
         variables = InventoryVariables.model_validate(inherited)
         ansible, mcp = variables.ansible_network_os, variables.mcp_platform
         if (
@@ -344,29 +379,22 @@ def build_inventory(
         ):
             raise AppError(
                 "inventory_platform_conflict",
-                f"{host} has conflicting platform declarations",
-                path=host,
+                f"{name} has conflicting platform declarations",
+                path=name,
             )
         eligible = ansible == "eos" or mcp == "arista_eos"
         read = eligible and variables.mcp_read_allowed
         diagnostics = read and variables.mcp_diagnostics_allowed
-        devices[host] = Device(
-            name=host,
-            endpoint=variables.ansible_host or host,
+        host.data[DEVICE_POLICY] = Device(
+            name=name,
+            endpoint=variables.ansible_host or name,
             eligible=eligible,
             read_allowed=read,
             diagnostics_allowed=diagnostics,
             packet_capture_allowed=diagnostics and variables.mcp_packet_capture_allowed,
-            groups=tuple(membership[host]),
             variables=variables,
         )
-    groups["all"] = Group(hosts=set(hosts), children=set(groups) - {"all"})
-    return Inventory(
-        path=path,
-        schema_kind=schema,
-        devices=devices,
-        groups=dict(sorted(groups.items(), key=lambda item: inventory_order(item[0]))),
-    )
+    return EosInventory(inventory, path, schema)
 
 
 def inventory_order(value: str) -> tuple[str, str, str]:
@@ -391,8 +419,8 @@ def validate_vars(variables: Vars, path: str, canonical: bool) -> None:
         ) from None
 
 
-def connection_host(device: Device, config: Config) -> Host:
-    """Resolve device credentials and construct a Nornir eAPI host."""
+def connection_options(device: Device, config: Config) -> ConnectionOptions:
+    """Resolve settings for the host's Nornir eAPI connection."""
     variables, defaults = device.variables, config.default_connection
     username = variables.mcp_user or variables.ansible_user or defaults.ansible_user
     if not username:
@@ -447,12 +475,11 @@ def connection_host(device: Device, config: Config) -> Host:
         timeout_ms=config.read_timeout_ms,
         response_limit=config.max_response_size_bytes,
     )
-    return Host(
-        device.name,
+    return ConnectionOptions(
         hostname=device.endpoint,
         username=username,
         password=password,
         platform="eos",
         port=variables.ansible_httpapi_port or defaults.ansible_httpapi_port or 443,
-        connection_options={CONNECTION_NAME: ConnectionOptions(extras=options.model_dump())},
+        extras=options.model_dump(),
     )

@@ -10,7 +10,7 @@ from cyclopts import App, Parameter
 from pydantic import BaseModel
 
 from .config import AppError, Config, RemoteInventory, load_config
-from .inventory import Inventory
+from .inventory import EosInventory
 from .inventory_sources import load_inventory
 from .models import InventoryValidation, TargetResult
 from .reads import Reads
@@ -72,7 +72,7 @@ def validate_inventory(
     settings = load_config(config, inventory)
     source = require_inventory(settings, code="inventory_path_missing")
     note = "Inventory-only mode skips startup connection validation."
-    loaded: Inventory | None = None
+    loaded: EosInventory | None = None
     errors = []
     try:
         loaded = load_inventory(source)

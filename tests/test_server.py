@@ -11,7 +11,7 @@ from nornir_eos_eapi import CommandResult, EapiConnection, EapiError, OutputMode
 
 from eos_mcp.config import AppError, Config
 from eos_mcp.diagnostics import Diagnostics
-from eos_mcp.inventory import parse_inventory
+from eos_mcp.inventory import device_policy, parse_inventory
 from eos_mcp.runtime import Runtime
 from eos_mcp.server import create_server
 
@@ -75,14 +75,39 @@ all:
 """,
     )
     inventory = parse_inventory(path)
-    leaf = inventory.devices["leaf"]
+    host = inventory.native.hosts["leaf"]
+    leaf = device_policy(host)
     assert leaf.read_allowed
     assert leaf.variables.mcp_user == "readonly"
     assert leaf.variables.ansible_password is not None
     assert "disposable-test-password" not in repr(leaf.variables)
-    assert "disposable-test-password" not in inventory.model_dump_json()
-    assert inventory.target("parent") == ("group", [leaf])
-    assert leaf.groups == ("child", "parent")
+    view = inventory.view()
+    assert "disposable-test-password" not in view.model_dump_json()
+    assert inventory.target("parent") == ("group", [host])
+    assert inventory.target("all") == ("group", [host])
+    assert inventory.native.children_of_group("parent") == {host}
+    assert view.hosts[0].group_memberships == ["child", "parent"]
+
+
+def test_inventory_prefers_deeper_group_across_branches(tmp_path: Path) -> None:
+    """Apply depth precedence when native group order would deny a host."""
+    inventory = parse_inventory(
+        inventory_file(
+            tmp_path,
+            """\
+vars: {ansible_network_os: eos}
+hosts: {leaf: {}}
+groups:
+  shallow: {hosts: [leaf], vars: {mcp_read_allowed: false}}
+  parent: {children: [deep]}
+  deep: {hosts: [leaf], vars: {mcp_read_allowed: true}}
+""",
+        )
+    )
+    host = inventory.native.hosts["leaf"]
+    assert host["mcp_read_allowed"] is False
+    assert device_policy(host).read_allowed is True
+    assert inventory.target("parent") == ("group", [host])
 
 
 @pytest.mark.parametrize(
@@ -219,9 +244,12 @@ def test_timed_out_diagnostic_holds_slot_until_late_confirmation(
 
         async def connect(task: Task) -> Connection:
             """Supply the delayed diagnostic connection."""
+            assert task.host is runtime.nornir.inventory.hosts["eos1"]
+            assert task.nornir.data is runtime.nornir.data
             return Connection()
 
         monkeypatch.setattr(runtime, "connection", connect)
+        runtime.nornir.data.failed_hosts.add("eos1")
         diagnostics = Diagnostics(runtime)
         try:
             pending = asyncio.create_task(

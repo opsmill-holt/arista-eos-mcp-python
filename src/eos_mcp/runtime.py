@@ -7,16 +7,15 @@ from importlib.metadata import version
 from uuid import uuid4
 
 from nornir.core import Nornir
-from nornir.core.inventory import Hosts
-from nornir.core.inventory import Inventory as NornirInventory
+from nornir.core.inventory import Host
 from nornir.core.plugins.connections import CapabilityConnectionPluginRegister
-from nornir.core.task import Result, Task
+from nornir.core.task import Task
 from nornir.plugins.runners import AsyncioRunner
 from nornir_eos_eapi import CONNECTION_NAME, CommandResult, EapiConnection, EapiError, OutputMode
 
 from .capacity import Capacity
 from .config import AppError, Config
-from .inventory import Device, Inventory, connection_host
+from .inventory import Device, EosInventory, connection_options, device_policy, inventory_order
 from .models import (
     CapacitySnapshot,
     DeniedDevice,
@@ -42,19 +41,20 @@ type DeviceTask = Callable[[Task, Device], Awaitable[list[DeviceResult]]]
 
 
 class Runtime:
-    def __init__(self, config: Config, inventory: Inventory, *, validate: bool = True):
+    def __init__(self, config: Config, inventory: EosInventory, *, validate: bool = True):
         """Initialize the validated host connections, runner, and capacity."""
         CapabilityConnectionPluginRegister.auto_register()
         self.config = config
         self.inventory = inventory
         self.instance_id = str(uuid4())
         self.started_at = datetime.now(UTC).isoformat()
-        hosts = Hosts()
         self.connection_errors: dict[str, AppError] = {}
-        for device in inventory.devices.values():
+        for name in sorted(inventory.native.hosts, key=inventory_order):
+            host = inventory.native.hosts[name]
+            device = device_policy(host)
             if device.eligible:
                 try:
-                    hosts[device.name] = connection_host(device, config)
+                    host.connection_options[CONNECTION_NAME] = connection_options(device, config)
                 except AppError as error:
                     self.connection_errors[device.name] = error
         if validate and self.connection_errors:
@@ -64,7 +64,7 @@ class Runtime:
                 + ", ".join(str(error) for error in self.connection_errors.values()),
             )
         self.nornir = Nornir(
-            inventory=NornirInventory(hosts=hosts),
+            inventory=inventory.native,
             runner=AsyncioRunner(config.read_fan_out),
         )
         self.capacity = Capacity(config)
@@ -79,26 +79,26 @@ class Runtime:
         self.capacity.close()
         await self.nornir.aclose_connections(on_good=True, on_failed=True)
 
-    def target(self, name: str, operation: Operation = "read") -> tuple[TargetType, list[Device]]:
+    def target(self, name: str, operation: Operation = "read") -> tuple[TargetType, list[Host]]:
         """Resolve an inventory target and enforce its operation policy."""
-        target_type, devices = self.inventory.target(name)
-        self._validate_target(name, devices, operation)
-        return target_type, devices
+        target_type, hosts = self.inventory.target(name)
+        self._validate_target(name, hosts, operation)
+        return target_type, hosts
 
-    def _validate_target(self, name: str, devices: list[Device], operation: Operation) -> None:
+    def _validate_target(self, name: str, hosts: list[Host], operation: Operation) -> None:
         """Check target size and access before eAPI dispatch."""
-        if not devices:
+        if not hosts:
             raise AppError("no_eligible_targets", f"Target {name} resolved to zero hosts")
-        denied = [host.name for host in devices if not host.read_allowed]
+        denied = [host.name for host in hosts if not device_policy(host).read_allowed]
         if denied:
             raise AppError("policy_denied", f"Policy denied for target {name}: {', '.join(denied)}")
-        if len(devices) > self.config.max_read_targets:
+        if len(hosts) > self.config.max_read_targets:
             raise AppError(
                 "read_target_limit_exceeded",
                 f"Target exceeds maxReadTargets ({self.config.max_read_targets})",
             )
         if operation != "read":
-            denied = [host.name for host in devices if not host.allowed(operation)]
+            denied = [host.name for host in hosts if not device_policy(host).allowed(operation)]
             if denied:
                 code = (
                     "diagnostic_policy_denied"
@@ -118,23 +118,23 @@ class Runtime:
             max_read_targets=self.config.max_read_targets,
         )
         try:
-            target_type, devices = self.inventory.target(target)
+            target_type, hosts = self.inventory.target(target)
         except AppError as error:
             result.error = error.details()
             return result
         result.target_type = target_type
-        result.resolved_devices = [device.name for device in devices]
-        result.target_count = len(devices)
+        result.resolved_devices = [host.name for host in hosts]
+        result.target_count = len(hosts)
         result.denied_devices = [
             DeniedDevice(
                 inventory_hostname=device.name,
                 reason="ineligible" if not device.eligible else "inventory_policy_denied",
             )
-            for device in devices
+            for device in map(device_policy, hosts)
             if not device.allowed(operation)
         ]
         try:
-            self._validate_target(target, devices, operation)
+            self._validate_target(target, hosts, operation)
         except AppError as error:
             result.error = error.details()
         else:
@@ -143,7 +143,7 @@ class Runtime:
 
     async def connection(self, task: Task) -> EapiConnection:
         """Get the async eAPI connection for a Nornir task host."""
-        return await task.host.aget_connection(CONNECTION_NAME, self.nornir.config)
+        return await task.host.aget_connection(CONNECTION_NAME, task.nornir.config)
 
     async def read(
         self,
@@ -165,7 +165,7 @@ class Runtime:
     async def dispatch[R: TargetResult](
         self,
         target: str,
-        resolved: tuple[TargetType, list[Device]],
+        resolved: tuple[TargetType, list[Host]],
         work: DeviceTask,
         *,
         fallback: str,
@@ -175,27 +175,20 @@ class Runtime:
         diagnostic: bool = False,
     ) -> R:
         """Run a task across the target and assemble the size-limited response."""
-        target_type, devices = resolved
-        runnable = {
-            device.name: device for device in devices if device.name not in self.connection_errors
-        }
+        target_type, hosts = resolved
+        runnable = {host.name for host in hosts if host.name not in self.connection_errors}
 
-        async def run(task: Task) -> Result[list[DeviceResult]]:
+        async def run(task: Task) -> list[DeviceResult]:
             """Execute one host's task and capture expected failures."""
-            device = runnable[task.host.name]
+            device = device_policy(task.host)
             try:
-                payload = await work(task, device)
+                return await work(task, device)
             except (AppError, EapiError) as error:
-                payload = [failure(device, error, fallback)]
-            return Result(host=task.host, result=payload)
+                return [failure(device, error, fallback)]
 
-        selected = self.nornir.filter(filter_func=lambda host: host.name in runnable)
+        selected = self.nornir.filter(lambda host: host.name in runnable)
         if diagnostic:
-            selected = Nornir(
-                inventory=selected.inventory,
-                config=self.nornir.config,
-                runner=AsyncioRunner(max(1, len(runnable))),
-            )
+            selected = selected.with_runner(AsyncioRunner(max(1, len(runnable))))
         timeout = deadline_ms / 1000 if deadline_ms is not None else None
         try:
             async with asyncio.timeout(timeout):
@@ -206,20 +199,22 @@ class Runtime:
             raise AppError("operation_timeout", f"{operation} exceeded {deadline_ms} ms") from error
 
         results = []
-        for device in devices:
-            if device.name in self.connection_errors:
-                results.append(failure(device, self.connection_errors[device.name], fallback))
+        for host in hosts:
+            if host.name in self.connection_errors:
+                results.append(
+                    failure(device_policy(host), self.connection_errors[host.name], fallback)
+                )
                 continue
-            outcome = outcomes[device.name][0]
+            outcome = outcomes[host.name][0]
             if outcome.exception:
-                results.append(failure(device, outcome.exception, fallback))
+                results.append(failure(device_policy(host), outcome.exception, fallback))
             else:
                 results.extend(outcome.result)
         success_count = sum(entry.status == "success" for entry in results)
         result = response(
             target=target,
             target_type=target_type,
-            resolved_devices=[device.name for device in devices],
+            resolved_devices=[host.name for host in hosts],
             summary=ResultSummary(
                 total_count=len(results),
                 success_count=success_count,
@@ -242,7 +237,7 @@ class Runtime:
 
 def server_info(
     config: Config,
-    inventory: Inventory | None,
+    inventory: EosInventory | None,
     instance_id: str | None = None,
     started_at: str | None = None,
     capacity: CapacitySnapshot | None = None,
