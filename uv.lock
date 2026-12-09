@@ -52,6 +52,7 @@ name = "arista-eos-mcp"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cyclopts" },
     { name = "fastmcp" },
     { name = "mcp-types" },
     { name = "nornir" },
@@ -77,6 +78,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cyclopts", specifier = ">=5.7.3,<6" },
     { name = "fastmcp", specifier = "==4.2.7a3" },
     { name = "mcp-types", specifier = ">=2.3,<3" },
     { name = "nornir", specifier = "==3.7.0b1" },

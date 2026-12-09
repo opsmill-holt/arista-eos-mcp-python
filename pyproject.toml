@@ -11,6 +11,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 readme = "README.md"
 dependencies = [
+  "cyclopts>=5.7.3,<6",
   "fastmcp==4.2.7a3",
   "mcp-types>=2.3,<3",
   "nornir==3.7.0b1",

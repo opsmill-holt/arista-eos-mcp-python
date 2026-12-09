@@ -37,27 +37,27 @@ Use the optional Nornir plugins to load inventory from [NetBox or Infrahub](docs
 
 ## Run locally with `uvx`
 
-Run `command -v uvx` to find the executable and use absolute paths for the checkout, inventory, and credentials file. Create a private file outside the checkout, such as `/path/to/eos-mcp.env`, with the variable named by your inventory's `mcp_password_env`.
+Use uv 0.12.1 or newer. Run `command -v uvx` to find the executable and use absolute paths for the checkout, inventory, and credentials file. Create a private file outside the checkout, such as `/path/to/eos-mcp.env`, with the variable named by your inventory's `mcp_password_env`.
 
 ```dotenv
 EOS_MCP_PASSWORD='replace-with-your-eAPI-password'
 ```
 
-`--from` points to the local server package. `--with` supplies the eAPI plugin from the same checkout. Test connectivity first, then use the same launch arguments with `serve`. [uv tool guide](https://docs.astral.sh/uv/guides/tools/)
+`--from` points to the checkout. uvx resolves the eAPI plugin from the same workspace. Test connectivity with `probe`, then launch the server. [uv tool guide](https://docs.astral.sh/uv/guides/tools/)
 
 ```sh
 uvx --python 3.14 --env-file /path/to/eos-mcp.env \
   --from /path/to/arista-eos-mcp \
-  --with /path/to/arista-eos-mcp/packages/nornir-eos-eapi \
   eos-mcp-server probe --inventory /path/to/inventory.yml --target leafs
 
 uvx --python 3.14 --env-file /path/to/eos-mcp.env \
   --from /path/to/arista-eos-mcp \
-  --with /path/to/arista-eos-mcp/packages/nornir-eos-eapi \
-  eos-mcp-server serve --inventory /path/to/inventory.yml
+  eos-mcp-server --inventory /path/to/inventory.yml
 ```
 
-`serve` waits for an MCP client on stdin. For a server YAML file, replace `--inventory /path/to/inventory.yml` with `--config /path/to/server.yml`. For NetBox or Infrahub, quote the checkout path with the extra in the `--from` argument, for example `"/path/to/arista-eos-mcp[netbox]"`, and add the source token to the credentials file. [Remote inventory configuration](docs/inventory-sources.md)
+Serving over stdio is the default. The process waits for an MCP client on stdin. For a server YAML file, replace `--inventory /path/to/inventory.yml` with `--config /path/to/server.yml`. For NetBox or Infrahub, quote the checkout path with the extra in the `--from` argument, for example `"/path/to/arista-eos-mcp[netbox]"`, and add the source token to the credentials file. [Remote inventory configuration](docs/inventory-sources.md)
+
+To run a committed version without a local checkout, set `--from` to `"git+https://github.com/opsmill-holt/arista-eos-mcp.git@COMMIT_SHA"` and replace `COMMIT_SHA` with the commit you want. uvx uses your Git credentials if the repository requires authentication.
 
 ## Configure Claude Desktop over stdio
 
@@ -72,8 +72,7 @@ In Claude Desktop, open **Settings → Developer → Edit Config**. Add the `eos
         "--python", "3.14",
         "--env-file", "/path/to/eos-mcp.env",
         "--from", "/path/to/arista-eos-mcp",
-        "--with", "/path/to/arista-eos-mcp/packages/nornir-eos-eapi",
-        "eos-mcp-server", "serve",
+        "eos-mcp-server",
         "--inventory", "/path/to/inventory.yml"
       ]
     }
@@ -89,8 +88,7 @@ Run this in the project where you want to use the server. With `--scope local`, 
 claude mcp add --scope local --transport stdio eos -- /path/to/uvx \
   --python 3.14 --env-file /path/to/eos-mcp.env \
   --from /path/to/arista-eos-mcp \
-  --with /path/to/arista-eos-mcp/packages/nornir-eos-eapi \
-  eos-mcp-server serve --inventory /path/to/inventory.yml
+  eos-mcp-server --inventory /path/to/inventory.yml
 
 claude mcp list
 ```
