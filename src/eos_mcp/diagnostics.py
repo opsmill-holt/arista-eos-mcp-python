@@ -3,19 +3,29 @@
 import asyncio
 import ipaddress
 import re
-from dataclasses import dataclass
-from typing import Literal
+from functools import partial
 
 from nornir.core.task import Task
 from nornir_eos_eapi import EapiError
+from pydantic import BaseModel, ConfigDict
 
 from .config import AppError
 from .inventory import Device
+from .models import (
+    CaptureFinding,
+    CaptureRequest,
+    DeviceResult,
+    DeviceSuccess,
+    DiagnosticRequest,
+    DiagnosticResult,
+    PingFinding,
+    PingRequest,
+    RoundTripTime,
+)
 from .reads import CONTROL
-from .runtime import Payload, Runtime, failure, success
+from .runtime import Runtime, failure
 
-Kind = Literal["ping", "packet_capture"]
-ADDRESS = ipaddress.IPv4Address | ipaddress.IPv6Address
+type Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 VRF = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,63}")
 INTERFACE = re.compile(
     r"(?:Ethernet[0-9]+(?:/[0-9]+){0,2}(?:\.[0-9]+)?|"
@@ -40,20 +50,17 @@ EVIDENCE_ERRORS = {
 }
 
 
-@dataclass(frozen=True)
-class Diagnostic:
-    kind: Kind
+class Diagnostic(BaseModel):
+    model_config = ConfigDict(frozen=True)
     command: str
     http_ms: int
     hold_ms: int
     native_seconds: float | None
     destination: str | None = None
 
-    def identity(self) -> Payload:
-        return {} if self.destination is None else {"destination": self.destination}
 
-
-def address(value: str) -> ADDRESS:
+def address(value: str) -> Address:
+    """Validate and parse an unscoped unicast IP literal."""
     try:
         parsed = ipaddress.ip_address(value)
     except ValueError as error:
@@ -71,6 +78,7 @@ def address(value: str) -> ADDRESS:
 
 
 def check_vrf(vrf: str | None) -> None:
+    """Validate a VRF name when one is supplied."""
     if vrf is not None and not VRF.fullmatch(vrf):
         raise AppError(
             "diagnostic_vrf_invalid", "VRF must be a single safe identifier of 1–64 characters"
@@ -78,13 +86,15 @@ def check_vrf(vrf: str | None) -> None:
 
 
 def bounded(value: int | None, default: int, maximum: int, code: str, label: str) -> int:
+    """Select a default or validate a requested diagnostic limit."""
     result = default if value is None else value
     if not 1 <= result <= maximum:
         raise AppError(code, f"{label} must be between 1 and {maximum}")
     return result
 
 
-def ping_finding(output: str, count: int) -> Payload:
+def ping_finding(output: str, count: int) -> PingFinding:
+    """Parse packet counts, loss, and timing from EOS ping output."""
     text = output.replace("\r\n", "\n")
     if re.search(r"^(?:ping6?:|%)", text, re.M):
         raise AppError("diagnostic_command_failed", "EOS could not execute the requested ping")
@@ -110,22 +120,22 @@ def ping_finding(output: str, count: int) -> Payload:
             raise mismatch from error
         if not received or not 0 <= low <= average <= high < float("inf"):
             raise mismatch
-        rtt = {"min": low, "avg": average, "max": high}
+        rtt = RoundTripTime(min=low, avg=average, max=high)
     elif re.search(r"^(?:rtt|round-trip) ", text, re.M):
         raise mismatch
     reachability = "unreachable" if not received else "reachable" if received == sent else "partial"
-    return {
-        "kind": "ping",
-        "reachability": reachability,
-        "packets_sent": sent,
-        "packets_received": received,
-        "packet_loss_percent": round(loss, 4),
-        "rtt_ms": rtt,
-    }
+    return PingFinding(
+        reachability=reachability,
+        packets_sent=sent,
+        packets_received=received,
+        packet_loss_percent=round(loss, 4),
+        rtt_ms=rtt,
+    )
 
 
 class Diagnostics:
     def __init__(self, runtime: Runtime):
+        """Bind diagnostics to the shared runtime and its limits."""
         self.runtime = runtime
         self.config = runtime.config.diagnostics
 
@@ -137,7 +147,8 @@ class Diagnostics:
         vrf: str | None,
         source: str | None,
         include_raw: bool,
-    ) -> Payload:
+    ) -> DiagnosticResult:
+        """Validate a ping request and prepare one command per destination."""
         cfg = self.config
         if not 1 <= len(destinations) <= cfg.max_destinations_per_request:
             raise AppError(
@@ -165,11 +176,7 @@ class Diagnostics:
                     "diagnostic_source_invalid",
                     "Source and destination must use the same address family",
                 )
-        request = {"kind": "ping", "destinations": destinations, "count": count}
-        if vrf is not None:
-            request["vrf"] = vrf
-        if source is not None:
-            request["source"] = source
+        request = PingRequest(destinations=destinations, count=count, vrf=vrf, source=source)
         commands = []
         for destination, ip in zip(destinations, parsed, strict=True):
             words = [
@@ -189,12 +196,13 @@ class Diagnostics:
             ]
             commands.append(
                 Diagnostic(
-                    "ping",
-                    " ".join(words),
-                    cfg.http_timeout_ms,
-                    cfg.command_timeout_ms,
-                    cfg.command_timeout_ms / 1000 if cfg.native_request_timeout else None,
-                    destination,
+                    command=" ".join(words),
+                    http_ms=cfg.http_timeout_ms,
+                    hold_ms=cfg.command_timeout_ms,
+                    native_seconds=cfg.command_timeout_ms / 1000
+                    if cfg.native_request_timeout
+                    else None,
+                    destination=destination,
                 )
             )
         return await self.execute(
@@ -209,7 +217,8 @@ class Diagnostics:
         capture_filter: str | None,
         packet_count: int | None,
         window_seconds: int | None,
-    ) -> Payload:
+    ) -> DiagnosticResult:
+        """Validate a capture request and prepare its bounded command."""
         cfg = self.config
         if not INTERFACE.fullmatch(interface):
             raise AppError(
@@ -243,43 +252,52 @@ class Diagnostics:
             "packet_capture_window_invalid",
             "Window",
         )
-        request = {
-            "kind": "packet_capture",
-            "interface": interface,
-            "packet_count": count,
-            "window_seconds": window,
-        }
+        request = CaptureRequest(
+            interface=interface,
+            packet_count=count,
+            window_seconds=window,
+            vrf=vrf,
+            filter=capture_filter,
+        )
         words = ["tcpdump", "interface", interface]
         if vrf is not None:
-            request["vrf"] = vrf
             words.extend(["vrf", vrf])
         words.extend(["packet-count", str(count)])
         if capture_filter is not None:
-            request["filter"] = capture_filter
             words.extend(["filter", capture_filter])
         command = Diagnostic(
-            "packet_capture", " ".join(words), window * 1000 + 5000, window * 1000 + 2000, window
+            command=" ".join(words),
+            http_ms=window * 1000 + 5000,
+            hold_ms=window * 1000 + 2000,
+            native_seconds=window,
         )
         return await self.execute(
             target, request, [command], False, cfg.capture_overall_operation_timeout_ms
         )
 
     async def execute(
-        self, target: str, request: Payload, commands: list[Diagnostic], raw: bool, deadline_ms: int
-    ) -> Payload:
-        kind = commands[0].kind
+        self,
+        target: str,
+        request: DiagnosticRequest,
+        commands: list[Diagnostic],
+        raw: bool,
+        deadline_ms: int,
+    ) -> DiagnosticResult:
+        """Enforce request budgets and dispatch the prepared diagnostics."""
+        kind = request.kind
         resolved = self.runtime.target(target, kind)
-        if kind == "ping":
-            cost, budget = request["count"] * len(commands), self.config.max_probes_per_request
+        if isinstance(request, PingRequest):
+            cost, budget = request.count * len(commands), self.config.max_probes_per_request
             code, setting = "diagnostic_probe_limit_exceeded", "maxProbesPerRequest"
         else:
-            cost, budget = request["packet_count"], self.config.max_capture_packets_per_request
+            cost, budget = request.packet_count, self.config.max_capture_packets_per_request
             code, setting = "packet_capture_packet_limit_exceeded", "maxCapturePacketsPerRequest"
         if len(resolved[1]) * cost > budget:
             raise AppError(code, f"Request exceeds {setting} {budget}")
         deadline = asyncio.get_running_loop().time() + deadline_ms / 1000
 
-        async def run(task: Task, device: Device) -> list[Payload]:
+        async def run(task: Task, device: Device) -> list[DeviceResult]:
+            """Run the prepared commands concurrently for one device."""
             executions = []
             async with asyncio.TaskGroup() as group:
                 for diagnostic in commands:
@@ -299,7 +317,7 @@ class Diagnostics:
             fallback="diagnostic_execution_failed",
             operation=f"eos_{kind}",
             deadline_ms=deadline_ms,
-            extra={"request": request},
+            response=partial(DiagnosticResult, request=request),
             diagnostic=True,
         )
 
@@ -308,23 +326,27 @@ class Diagnostics:
         task: Task,
         device: Device,
         diagnostic: Diagnostic,
-        request: Payload,
+        request: DiagnosticRequest,
         *,
         raw: bool,
         deadline: float,
-    ) -> Payload:
+    ) -> DeviceResult:
+        """Reserve capacity, execute one diagnostic, and interpret its outcome."""
         capacity = self.runtime.capacity
-        slot = await capacity.acquire(device.name, diagnostic.kind)
+        slot = await capacity.acquire(device.name, request.kind)
         try:
             connection = await self.runtime.connection(task)
         except (AppError, EapiError) as error:
             capacity.release(slot)
-            return failure(device, error, "diagnostic_execution_failed", **diagnostic.identity())
+            return failure(
+                device, error, "diagnostic_execution_failed", destination=diagnostic.destination
+            )
         except BaseException:
             capacity.release(slot)
             raise
 
         async def request_output() -> str | EapiError | None:
+            """Run the eAPI request and update its reservation on completion."""
             try:
                 (result,) = await connection.run(
                     [diagnostic.command],
@@ -348,11 +370,9 @@ class Diagnostics:
                 capacity.mark_uncertain(slot, error.code, diagnostic.hold_ms)
                 return error
             capacity.release(slot)
-            return result["output"]
+            return result.output
 
-        operation = asyncio.create_task(
-            request_output(), name=f"eapi:{diagnostic.kind}:{device.name}"
-        )
+        operation = asyncio.create_task(request_output(), name=f"eapi:{request.kind}:{device.name}")
         self.runtime.diagnostic_tasks.add(operation)
         operation.add_done_callback(self.runtime.diagnostic_tasks.discard)
         try:
@@ -371,11 +391,12 @@ class Diagnostics:
 def interpret(
     device: Device,
     diagnostic: Diagnostic,
-    request: Payload,
+    request: DiagnosticRequest,
     observed: str | EapiError | None,
     raw: bool,
-) -> Payload:
-    fields = diagnostic.identity()
+) -> DeviceResult:
+    """Convert the device output or error into a diagnostic result."""
+    raw_output = observed if raw and isinstance(observed, str) else None
     if isinstance(observed, EapiError):
         error = observed
         if observed.code in EVIDENCE_ERRORS:
@@ -386,18 +407,22 @@ def interpret(
                     for entry in entries
                     if isinstance(entry, dict) and isinstance(entry.get("output"), str)
                 )
-                fields["raw_output"] = evidence or str(observed)
+                raw_output = evidence or str(observed)
             error = EapiError(observed.code, f"EOS diagnostic request failed ({observed.code})")
-        return failure(device, error, "diagnostic_execution_failed", **fields)
-    if raw and observed is not None:
-        fields["raw_output"] = observed
+        return failure(
+            device,
+            error,
+            "diagnostic_execution_failed",
+            destination=diagnostic.destination,
+            raw_output=raw_output,
+        )
     try:
-        if diagnostic.kind == "ping":
+        if isinstance(request, PingRequest):
             if observed is None:
                 raise AppError(
                     "ping_device_time_limit_reached", "EOS stopped the ping before it finished"
                 )
-            finding = ping_finding(observed, request["count"])
+            finding = ping_finding(observed, request.count)
         else:
             packets = (
                 [line for line in observed.splitlines() if line.strip()]
@@ -408,13 +433,24 @@ def interpret(
                 raise AppError(
                     "packet_capture_filter_rejected", "tcpdump exited without capturing any packets"
                 )
-            finding = {
-                "kind": "packet_capture",
-                "capture": "unfilled" if observed is None else "complete",
-                "requested_packet_count": request["packet_count"],
-                "window_seconds": request["window_seconds"],
-                "packets": packets,
-            }
+            finding = CaptureFinding(
+                capture="unfilled" if observed is None else "complete",
+                requested_packet_count=request.packet_count,
+                window_seconds=request.window_seconds,
+                packets=packets,
+            )
     except AppError as error:
-        return failure(device, error, "diagnostic_execution_failed", **fields)
-    return success(device, finding=finding, **fields)
+        return failure(
+            device,
+            error,
+            "diagnostic_execution_failed",
+            destination=diagnostic.destination,
+            raw_output=raw_output,
+        )
+    return DeviceSuccess(
+        inventory_hostname=device.name,
+        resolved_endpoint=device.endpoint,
+        finding=finding,
+        destination=diagnostic.destination,
+        raw_output=raw_output,
+    )

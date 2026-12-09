@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastmcp import Client
 from nornir.core.task import Task
-from nornir_eos_eapi import EapiConnection, EapiError
+from nornir_eos_eapi import CommandResult, EapiConnection, EapiError, OutputMode
 
 from eos_mcp.config import AppError, Config
 from eos_mcp.diagnostics import Diagnostics
@@ -17,6 +17,7 @@ from eos_mcp.server import create_server
 
 
 def inventory_file(tmp_path: Path, text: str) -> Path:
+    """Write an inventory fixture to a temporary file."""
     path = tmp_path / "inventory.yml"
     path.write_text(text, encoding="utf-8")
     return path
@@ -24,6 +25,7 @@ def inventory_file(tmp_path: Path, text: str) -> Path:
 
 @pytest.fixture
 def runtime(tmp_path: Path) -> Runtime:
+    """Create a runtime with a mixed-permission test inventory."""
     path = inventory_file(
         tmp_path,
         """\
@@ -49,6 +51,7 @@ groups:
 
 
 def test_inventory_validates_nested_inheritance(tmp_path: Path) -> None:
+    """Check host and policy inheritance in canonical YAML."""
     path = inventory_file(
         tmp_path,
         """\
@@ -56,6 +59,7 @@ all:
   vars:
     ansible_network_os: eos
     ansible_user: shared
+    ansible_password: disposable-test-password
   children:
     parent:
       vars:
@@ -73,7 +77,10 @@ all:
     inventory = parse_inventory(path)
     leaf = inventory.devices["leaf"]
     assert leaf.read_allowed
-    assert leaf.variables["mcp_user"] == "readonly"
+    assert leaf.variables.mcp_user == "readonly"
+    assert leaf.variables.ansible_password is not None
+    assert "disposable-test-password" not in repr(leaf.variables)
+    assert "disposable-test-password" not in inventory.model_dump_json()
     assert inventory.target("parent") == ("group", [leaf])
     assert leaf.groups == ("child", "parent")
 
@@ -92,6 +99,7 @@ all:
     ],
 )
 def test_inventory_rejects_bad_input(tmp_path: Path, document: str, code: str) -> None:
+    """Check the error code for each invalid inventory fixture."""
     with pytest.raises(AppError) as error:
         parse_inventory(inventory_file(tmp_path, document))
     assert error.value.code == code
@@ -101,22 +109,30 @@ def test_mcp_rejects_before_dispatch_and_preserves_partial_success(
     runtime: Runtime,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Verify tool validation, partial success, and shutdown over MCP."""
     calls: list[str] = []
     failing = True
 
     class Connection:
         def __init__(self, host: str):
+            """Bind the fake connection to one fixture host."""
             self.host = host
 
-        async def run(self, commands: list[str], mode: str, **kwargs: Any) -> list[dict[str, Any]]:
+        async def run(
+            self, commands: list[str], mode: OutputMode, **kwargs: Any
+        ) -> list[CommandResult]:
+            """Record a read and simulate a device failure when requested."""
             calls.append(self.host)
             if self.host == "eos2" and failing:
                 raise EapiError("eapi_http_error", "EOS eAPI returned HTTP 401")
             return [
-                {"command": commands[0], "output_format": mode, "output": {"modelName": "cEOS"}}
+                CommandResult(
+                    command=commands[0], output_format="json", output={"modelName": "cEOS"}
+                )
             ]
 
     async def connect(task: Task) -> Connection:
+        """Return a fake connection for the Nornir task host."""
         return Connection(task.host.name)
 
     monkeypatch.setattr(runtime, "connection", connect)
@@ -124,6 +140,7 @@ def test_mcp_rejects_before_dispatch_and_preserves_partial_success(
     monkeypatch.setattr(runtime.nornir, "aclose_connections", close_connections)
 
     async def run() -> None:
+        """Call the tools through an in-memory FastMCP client."""
         nonlocal failing
         async with Client(create_server(runtime)) as client:
             tools = {tool.name: tool for tool in await client.list_tools()}
@@ -181,16 +198,27 @@ def test_timed_out_diagnostic_holds_slot_until_late_confirmation(
     runtime: Runtime,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Check reservation retention and release after a late reply."""
+
     async def run() -> None:
+        """Control the response timing for a diagnostic request."""
         started, finish = asyncio.Event(), asyncio.Event()
 
         class Connection:
-            async def run(self, *args: Any, **kwargs: Any) -> list[dict[str, str]]:
+            async def run(self, *args: Any, **kwargs: Any) -> list[CommandResult]:
+                """Wait for the test to release a successful ping response."""
                 started.set()
                 await finish.wait()
-                return [{"output": "1 packets transmitted, 1 received, 0% packet loss\n"}]
+                return [
+                    CommandResult(
+                        command="ping",
+                        output_format="text",
+                        output="1 packets transmitted, 1 received, 0% packet loss\n",
+                    )
+                ]
 
         async def connect(task: Task) -> Connection:
+            """Supply the delayed diagnostic connection."""
             return Connection()
 
         monkeypatch.setattr(runtime, "connection", connect)
@@ -200,17 +228,17 @@ def test_timed_out_diagnostic_holds_slot_until_late_confirmation(
                 diagnostics.ping("eos1", ["127.0.0.1"], 1, None, None, False)
             )
             await asyncio.wait_for(started.wait(), 1)
-            assert runtime.capacity.snapshot()["active_count"] == 1
+            assert runtime.capacity.snapshot().active_count == 1
             with pytest.raises(AppError) as error:
                 await pending
             assert error.value.code == "operation_timeout"
             state = runtime.capacity.snapshot()
-            assert state["uncertain_count"] == 1
-            assert state["reservations"][0]["reason_code"] == "operation_timeout"
+            assert state.uncertain_count == 1
+            assert state.reservations[0].reason_code == "operation_timeout"
 
             finish.set()
             await asyncio.gather(*runtime.diagnostic_tasks)
-            assert runtime.capacity.snapshot()["reservations"] == []
+            assert runtime.capacity.snapshot().reservations == []
         finally:
             await runtime.aclose()
 
@@ -218,6 +246,7 @@ def test_timed_out_diagnostic_holds_slot_until_late_confirmation(
 
 
 def test_connection_entry_point_is_registered() -> None:
+    """Verify discovery of the standalone asyncio connection plugin."""
     from importlib.metadata import entry_points
 
     (plugin,) = entry_points(group="nornir.plugins.capability_connections", name="eos_eapi")

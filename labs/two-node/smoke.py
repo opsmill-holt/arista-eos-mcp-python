@@ -19,11 +19,13 @@ HOSTS = ["eos1", "eos2"]
 
 
 def require(condition: bool, message: str) -> None:
+    """Fail the smoke check with an actionable message."""
     if not condition:
         raise RuntimeError(message)
 
 
 async def call(client: Client, name: str, **arguments: Any) -> dict[str, Any]:
+    """Call an MCP tool and require a structured response."""
     result = await client.call_tool(f"eos_{name}", arguments)
     payload = result.structured_content
     if not isinstance(payload, dict):
@@ -32,6 +34,7 @@ async def call(client: Client, name: str, **arguments: Any) -> dict[str, Any]:
 
 
 def check_devices(payload: dict[str, Any], hosts: list[str]) -> list[dict[str, Any]]:
+    """Verify target order and successful responses for the expected devices."""
     require(payload["resolved_devices"] == hosts, f"Unexpected devices: {payload}")
     results = payload["results"]
     require(len(results) == len(hosts), f"Unexpected number of results: {payload}")
@@ -45,6 +48,7 @@ def check_devices(payload: dict[str, Any], hosts: list[str]) -> list[dict[str, A
 
 
 async def smoke(command: list[str]) -> None:
+    """Exercise the EOS tools against the running two-switch lab."""
     transport = StdioTransport(
         command[0],
         [*command[1:], "serve", "--inventory", str(INVENTORY)],
@@ -99,6 +103,7 @@ async def smoke(command: list[str]) -> None:
         print("PASS bounded packet capture with no matching traffic", flush=True)
 
         async def send_capture_traffic() -> None:
+            """Generate ICMP traffic from the peer during capture."""
             await asyncio.sleep(1)
             payload = await call(client, "ping", target="eos2", destinations=["192.0.2.1"], count=3)
             check_devices(payload, ["eos2"])

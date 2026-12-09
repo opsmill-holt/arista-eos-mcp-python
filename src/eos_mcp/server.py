@@ -13,17 +13,26 @@ from fastmcp.server.lifespan import lifespan
 from fastmcp.tools import ToolResult
 from mcp_types import ToolAnnotations
 from nornir_eos_eapi import OutputMode
-from pydantic import BeforeValidator, Field
+from pydantic import BaseModel, BeforeValidator, Field
 from pydantic.json_schema import SkipJsonSchema
 
 from .config import AppError, NonEmpty, Positive
 from .diagnostics import Diagnostics
-from .inventory import Operation
-from .reads import Reads, Severity
-from .runtime import NAME, VERSION, Payload, Runtime
+from .models import (
+    DiagnosticResult,
+    LoggingResult,
+    Operation,
+    RunningConfigResult,
+    Severity,
+    ShowResult,
+    TargetResult,
+)
+from .reads import Reads
+from .runtime import NAME, VERSION, Runtime
 
 
 def reject_explicit_null(value: object) -> object:
+    """Reject explicit nulls for optional MCP inputs."""
     if value is None:
         raise ValueError("Optional arguments must be omitted when unset")
     return value
@@ -37,19 +46,21 @@ READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 READ_ONLY_OPEN_WORLD = ToolAnnotations(read_only_hint=True, open_world_hint=True)
 
 
-def json_result(payload: Payload) -> ToolResult:
+def json_result(payload: BaseModel) -> ToolResult:
     """Preserve both representations of the upstream MCP result."""
+    data = payload.model_dump(mode="json")
     return ToolResult(
-        content=json.dumps(payload, indent=2, ensure_ascii=False),
-        structured_content=payload,
+        content=json.dumps(data, indent=2, ensure_ascii=False),
+        structured_content=data,
     )
 
 
-def expose[**P](operation: Callable[P, Awaitable[Payload]]) -> Callable[P, Awaitable[ToolResult]]:
+def expose[**P](operation: Callable[P, Awaitable[BaseModel]]) -> Callable[P, Awaitable[ToolResult]]:
     """Preserve the tool's signature for FastMCP schema generation."""
 
     @wraps(operation)
     async def wrapped(*args: P.args, **kwargs: P.kwargs) -> ToolResult:
+        """Run the operation and translate application errors for MCP clients."""
         try:
             payload = await operation(*args, **kwargs)
         except AppError as error:
@@ -66,6 +77,7 @@ def create_server(runtime: Runtime) -> FastMCP:
 
     @lifespan
     async def manage_runtime(_: FastMCP) -> AsyncIterator[None]:
+        """Close the runtime when the FastMCP server stops."""
         async with aclosing(runtime):
             yield
 
@@ -95,13 +107,13 @@ def create_server(runtime: Runtime) -> FastMCP:
 
     @mcp.tool(output_schema=None, annotations=READ_ONLY)
     @expose
-    async def eos_probe_devices(target: Target, include_raw: bool = False) -> Payload:
+    async def eos_probe_devices(target: Target, include_raw: bool = False) -> TargetResult:
         """Check eAPI connectivity, authentication and show command execution for each target device."""
         return await reads.version(target, include_raw, facts=False)
 
     @mcp.tool(output_schema=None, annotations=READ_ONLY)
     @expose
-    async def eos_get_facts(target: Target, include_raw: bool = False) -> Payload:
+    async def eos_get_facts(target: Target, include_raw: bool = False) -> TargetResult:
         """Collect core EOS version and hardware facts from the devices in a target."""
         return await reads.version(target, include_raw, facts=True)
 
@@ -113,7 +125,7 @@ def create_server(runtime: Runtime) -> FastMCP:
         commands: Omittable[list[NonEmpty]] = None,
         output_format: OutputMode = "auto",
         include_raw: bool = False,
-    ) -> Payload:
+    ) -> ShowResult:
         """Run EOS show commands and return JSON or text output.
 
         Provide exactly one of command or commands. In auto mode, the server
@@ -127,7 +139,7 @@ def create_server(runtime: Runtime) -> FastMCP:
         target: Target,
         minimum_severity: Severity = "warnings",
         message_count: Annotated[int, Field(ge=1, le=9999)] = 100,
-    ) -> Payload:
+    ) -> LoggingResult:
         """Read a bounded number of EOS log messages at the threshold severity or higher."""
         return await reads.logging(target, minimum_severity, message_count)
 
@@ -135,7 +147,7 @@ def create_server(runtime: Runtime) -> FastMCP:
     @expose
     async def eos_get_running_config(
         target: Target, section: Omittable[NonEmpty] = None
-    ) -> Payload:
+    ) -> RunningConfigResult:
         """Read the running configuration. Group targets require a section selector."""
         return await reads.running_config(target, section)
 
@@ -148,7 +160,7 @@ def create_server(runtime: Runtime) -> FastMCP:
         vrf: Omittable[NonEmpty] = None,
         source: Omittable[NonEmpty] = None,
         include_raw: bool = False,
-    ) -> Payload:
+    ) -> DiagnosticResult:
         """Run bounded ping from each device to one or more unicast IP literals.
 
         Destinations must be unique. A source address must use the same address
@@ -166,7 +178,7 @@ def create_server(runtime: Runtime) -> FastMCP:
         filter: Omittable[NonEmpty] = None,
         packet_count: Omittable[Positive] = None,
         window_seconds: Omittable[Positive] = None,
-    ) -> Payload:
+    ) -> DiagnosticResult:
         """Capture a bounded number of control-plane packets on one EOS interface.
 
         Use a full EOS interface name or any. A VRF can be supplied with any.

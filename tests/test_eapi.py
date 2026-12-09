@@ -4,13 +4,15 @@ from typing import Any
 
 import httpx
 import pytest
-from nornir_eos_eapi import EapiConnection, EapiError
+from nornir_eos_eapi import CommandResult, EapiConnection, EapiError
 
 
 def test_eapi_correlates_responses_and_falls_back_to_text() -> None:
+    """Verify reply correlation, fallback, and raw command results."""
     calls = []
 
     async def mock(request: httpx.Request) -> httpx.Response:
+        """Simulate JSON rejection, text success, and a mismatched reply."""
         body = json.loads(request.content)
         assert request.url == "https://eos.test/command-api"
         assert request.headers["authorization"].startswith("Basic ")
@@ -25,6 +27,7 @@ def test_eapi_correlates_responses_and_falls_back_to_text() -> None:
         return httpx.Response(200, json=response)
 
     async def run() -> None:
+        """Exercise the batch against the mocked eAPI transport."""
         connection = EapiConnection()
         await connection.aopen("eos.test", "lab", "lab", None, "eos")
         await connection.aclose()
@@ -35,7 +38,7 @@ def test_eapi_correlates_responses_and_falls_back_to_text() -> None:
             (result,) = await connection.run(
                 ["show version"], "auto", enable=True, include_raw=True
             )
-            assert result == {
+            assert result.model_dump() == {
                 "command": "show version",
                 "output_format": "text",
                 "output": "text result",
@@ -55,7 +58,10 @@ def test_eapi_correlates_responses_and_falls_back_to_text() -> None:
 
 
 def test_streaming_eapi_response_size_limit() -> None:
+    """Verify that an oversized response is rejected."""
+
     async def run() -> None:
+        """Run a request against an oversized mock response."""
         connection = EapiConnection()
         await connection.aopen("eos.test", "lab", "lab", None, "eos", {"response_limit": 8})
         await connection.aclose()
@@ -70,3 +76,12 @@ def test_streaming_eapi_response_size_limit() -> None:
             await connection.aclose()
 
     asyncio.run(run())
+
+
+def test_command_result_preserves_requested_null_raw_entry() -> None:
+    """Keep an explicit raw null and omit raw data when absent."""
+    fields = {"command": "show version", "output_format": "json", "output": None}
+    without_raw = CommandResult.model_validate(fields)
+    with_raw = CommandResult.model_validate({**fields, "raw_entry": None})
+    assert without_raw.model_dump() == fields
+    assert with_raw.model_dump() == {**fields, "raw_entry": None}

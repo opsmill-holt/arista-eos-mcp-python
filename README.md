@@ -112,6 +112,6 @@ uv build --all-packages
 
 GitHub Actions runs the Ruff and ty checks on pushes and pull requests.
 
-Install the two wheels together in a fresh environment. The plugin also installs on its own for use with Nornir's capability-aware connection registry under the name `eos_eapi`.
+Install the two wheels together in a fresh environment. The plugin also installs on its own for use with Nornir's capability-aware connection registry under the name `eos_eapi`. In Python, its `run()` method returns Pydantic `CommandResult` objects. Read `result.output` for the normalized output or call `result.model_dump()` to get a dictionary.
 
 Use the [two-switch cEOS lab](labs/two-node/README.md) to verify the installed executable over MCP stdio. The [implementation plan](docs/implementation-plan.md) records the compatibility baseline, design and validation milestones.

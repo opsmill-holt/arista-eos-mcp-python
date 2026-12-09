@@ -1,25 +1,25 @@
 """Read-only EOS commands and normalization of their results."""
 
 import re
-from typing import Literal
+from functools import partial
 
 from nornir.core.task import Task
 from nornir_eos_eapi import OutputMode
 
 from .config import AppError
 from .inventory import Device
-from .runtime import Payload, Runtime, success
+from .models import (
+    DeviceResult,
+    DeviceSuccess,
+    Facts,
+    LoggingResult,
+    RunningConfigResult,
+    Severity,
+    ShowResult,
+    TargetResult,
+)
+from .runtime import Runtime
 
-Severity = Literal[
-    "emergencies",
-    "alerts",
-    "critical",
-    "errors",
-    "warnings",
-    "notifications",
-    "informational",
-    "debugging",
-]
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 SQL_PREFIX = re.compile(
     r"^show\s+event-monitor\s+([a-z]+)(?![\w-])\s*(.*)$", re.I | re.S | re.ASCII
@@ -27,6 +27,7 @@ SQL_PREFIX = re.compile(
 
 
 def single_line(value: str, label: str) -> str:
+    """Validate a single-line EOS command or section selector."""
     value = value.strip()
     if not value:
         raise AppError("eos_input_empty", f"{label} must not be empty")
@@ -39,6 +40,7 @@ def single_line(value: str, label: str) -> str:
 
 
 def show_command(command: str) -> str:
+    """Normalize a read-only show command and check Event Monitor SQL."""
     match = SQL_PREFIX.fullmatch(command.strip())
     if match and "sqlite".startswith(match[1].lower()):
         statement = match[2].strip().removesuffix(";").rstrip()
@@ -61,14 +63,18 @@ def show_command(command: str) -> str:
 
 class Reads:
     def __init__(self, runtime: Runtime):
+        """Bind read operations to the shared runtime."""
         self.runtime = runtime
 
-    async def version(self, target: str, include_raw: bool, *, facts: bool) -> Payload:
-        async def run(task: Task, host: Device) -> list[Payload]:
+    async def version(self, target: str, include_raw: bool, *, facts: bool) -> TargetResult:
+        """Probe eAPI connectivity or return facts from show version."""
+
+        async def run(task: Task, host: Device) -> list[DeviceResult]:
+            """Read the version and project any requested facts and raw output."""
             commands = await self.runtime.read(task, ["show version"], include_raw=include_raw)
-            result = success(host)
+            details = None
             if facts:
-                output = commands[0]["output"]
+                output = commands[0].output
                 if not isinstance(output, dict):
                     raise AppError("facts_payload_invalid", "Unexpected show version payload")
                 fields = {
@@ -78,20 +84,25 @@ class Reads:
                     "version": "eos_version",
                     "systemMacAddress": "system_mac",
                 }
-                data = {"inventory_hostname": host.name}
-                data.update(
-                    {
-                        dest: output[key]
-                        for key, dest in fields.items()
-                        if isinstance(output.get(key), str)
-                    }
+                data = {
+                    field: output[key]
+                    for key, field in fields.items()
+                    if isinstance(output.get(key), str)
+                }
+                uptime = output.get("uptime")
+                details = Facts(
+                    inventory_hostname=host.name,
+                    uptime=uptime if type(uptime) in {int, float} else None,
+                    **data,
                 )
-                if type(output.get("uptime")) in {int, float}:
-                    data["uptime"] = output["uptime"]
-                result["facts"] = data
-            if include_raw:
-                result["command_results"] = commands
-            return [result]
+            return [
+                DeviceSuccess(
+                    inventory_hostname=host.name,
+                    resolved_endpoint=host.endpoint,
+                    facts=details,
+                    command_results=commands if include_raw else None,
+                )
+            ]
 
         return await self.runtime.dispatch(
             target,
@@ -99,6 +110,7 @@ class Reads:
             run,
             fallback="facts_collection_failed" if facts else "probe_failed",
             operation="eos_get_facts" if facts else "eos_probe_devices",
+            response=TargetResult,
             deadline_ms=self.runtime.config.overall_operation_timeout_ms,
         )
 
@@ -109,7 +121,8 @@ class Reads:
         commands: list[str] | None,
         output_format: OutputMode,
         include_raw: bool,
-    ) -> Payload:
+    ) -> ShowResult:
+        """Validate and execute a batch of EOS show commands."""
         if (command is None) == (commands is None):
             raise AppError(
                 "show_commands_input_invalid", "Exactly one of command or commands must be provided"
@@ -138,17 +151,21 @@ class Reads:
         enable = privileged_count > 0
         mode = "text" if enable and output_format == "auto" else output_format
 
-        async def run(task: Task, host: Device) -> list[Payload]:
+        async def run(task: Task, host: Device) -> list[DeviceResult]:
+            """Execute the batch on one host and attach its output format."""
             results = await self.runtime.read(
                 task, normalized, mode, enable=enable, include_raw=include_raw
             )
             command_results = (
-                [{**entry, "privileged": True} for entry in results] if enable else results
+                [entry.model_copy(update={"privileged": True}) for entry in results]
+                if enable
+                else results
             )
             return [
-                success(
-                    host,
-                    actual_output_format=results[0]["output_format"],
+                DeviceSuccess(
+                    inventory_hostname=host.name,
+                    resolved_endpoint=host.endpoint,
+                    actual_output_format=results[0].output_format,
                     command_results=command_results,
                 )
             ]
@@ -160,10 +177,11 @@ class Reads:
             fallback="show_command_failed",
             operation="eos_run_show",
             deadline_ms=self.runtime.config.overall_operation_timeout_ms,
-            extra={"requested_output_format": output_format},
+            response=partial(ShowResult, requested_output_format=output_format),
         )
 
-    async def running_config(self, target: str, section: str | None) -> Payload:
+    async def running_config(self, target: str, section: str | None) -> RunningConfigResult:
+        """Read the running configuration or a selected section."""
         section = single_line(section, "running config section") if section is not None else None
         resolved = self.runtime.target(target)
         if resolved[0] == "group" and section is None:
@@ -173,9 +191,16 @@ class Reads:
             )
         command = f"show running-config section {section}" if section else "show running-config"
 
-        async def run(task: Task, host: Device) -> list[Payload]:
+        async def run(task: Task, host: Device) -> list[DeviceResult]:
+            """Read the requested running-config section from one host."""
             (result,) = await self.runtime.read(task, [command], "text", enable=True)
-            return [success(host, config_text=result["output"])]
+            return [
+                DeviceSuccess(
+                    inventory_hostname=host.name,
+                    resolved_endpoint=host.endpoint,
+                    config_text=result.output,
+                )
+            ]
 
         return await self.runtime.dispatch(
             target,
@@ -184,10 +209,11 @@ class Reads:
             fallback="running_config_failed",
             operation="eos_get_running_config",
             deadline_ms=self.runtime.config.overall_operation_timeout_ms,
-            extra={"section_requested": section},
+            response=partial(RunningConfigResult, section_requested=section),
         )
 
-    async def logging(self, target: str, severity: Severity, count: int) -> Payload:
+    async def logging(self, target: str, severity: Severity, count: int) -> LoggingResult:
+        """Read logs at the requested severity threshold and message limit."""
         if not 1 <= count <= self.runtime.config.max_logging_messages_per_request:
             raise AppError(
                 "logging_message_count_limit_exceeded",
@@ -195,9 +221,17 @@ class Reads:
             )
         command = f"show logging threshold {severity} {count}"
 
-        async def run(task: Task, host: Device) -> list[Payload]:
+        async def run(task: Task, host: Device) -> list[DeviceResult]:
+            """Fetch the prepared logging query from one host."""
             (result,) = await self.runtime.read(task, [command], "text")
-            return [success(host, command=command, log_text=result["output"])]
+            return [
+                DeviceSuccess(
+                    inventory_hostname=host.name,
+                    resolved_endpoint=host.endpoint,
+                    command=command,
+                    log_text=result.output,
+                )
+            ]
 
         return await self.runtime.dispatch(
             target,
@@ -206,5 +240,5 @@ class Reads:
             fallback="logging_failed",
             operation="eos_show_logging",
             deadline_ms=self.runtime.config.overall_operation_timeout_ms,
-            extra={"minimum_severity": severity, "message_count": count},
+            response=partial(LoggingResult, minimum_severity=severity, message_count=count),
         )

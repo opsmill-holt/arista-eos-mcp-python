@@ -3,45 +3,72 @@
 import os
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any
 
 from nornir.core.inventory import ConnectionOptions, Host
-from nornir_eos_eapi import CONNECTION_NAME
+from nornir_eos_eapi import CONNECTION_NAME, EapiOptions
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
-from .config import AppError, Config, load_yaml
+from .config import AppError, Config, NonEmpty, load_yaml
+from .models import (
+    GroupView,
+    HostView,
+    InventorySchema,
+    InventorySummary,
+    InventoryView,
+    Operation,
+    TargetType,
+)
 
-Vars = dict[str, Any]
-Operation = Literal["read", "ping", "packet_capture"]
-BOOLEAN_VARS = {
-    "mcp_read_allowed",
-    "mcp_diagnostics_allowed",
-    "mcp_packet_capture_allowed",
-    "mcp_validate_certs",
-    "ansible_httpapi_validate_certs",
-}
-STRING_VARS = {
-    "ansible_host",
-    "ansible_user",
-    "mcp_user",
-    "ansible_network_os",
-    "mcp_platform",
-    "mcp_password_env",
-    "ansible_password",
-}
+type Vars = dict[str, Any]
 
 
-@dataclass
-class Group:
-    variables: Vars = field(default_factory=dict)
-    hosts: set[str] = field(default_factory=set)
-    children: set[str] = field(default_factory=set)
+class InventoryVariables(BaseModel):
+    """Recognized inventory variables with room for upstream extensions."""
+
+    model_config = ConfigDict(extra="allow", strict=True, frozen=True, hide_input_in_errors=True)
+
+    ansible_host: NonEmpty | None = None
+    ansible_user: NonEmpty | None = None
+    mcp_user: NonEmpty | None = None
+    ansible_network_os: NonEmpty | None = None
+    mcp_platform: NonEmpty | None = None
+    mcp_password_env: NonEmpty | None = None
+    ansible_password: Annotated[SecretStr, Field(min_length=1)] | None = None
+    ansible_httpapi_port: Annotated[int, Field(ge=1, le=65535)] | None = None
+    mcp_read_allowed: bool = True
+    mcp_diagnostics_allowed: bool = True
+    mcp_packet_capture_allowed: bool = True
+    mcp_validate_certs: bool | None = None
+    ansible_httpapi_validate_certs: bool | None = None
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def reject_nulls(cls, value: object) -> object:
+        """Reject explicit null values for known inventory variables."""
+        if value is None:
+            raise ValueError("Inventory variables must be omitted when unset")
+        return value
+
+    @field_validator("ansible_httpapi_port", mode="before")
+    @classmethod
+    def parse_port(cls, value: object) -> object:
+        """Accept decimal port strings used by existing inventories."""
+        if isinstance(value, str) and value.strip().isdecimal():
+            return int(value)
+        return value
 
 
-@dataclass(frozen=True)
-class Device:
+class Group(BaseModel):
+    variables: Vars = Field(default_factory=dict, repr=False, exclude=True)
+    hosts: set[str] = Field(default_factory=set)
+    children: set[str] = Field(default_factory=set)
+
+
+class Device(BaseModel):
+    model_config = ConfigDict(frozen=True)
     name: str
     endpoint: str
     eligible: bool
@@ -49,86 +76,95 @@ class Device:
     diagnostics_allowed: bool
     packet_capture_allowed: bool
     groups: tuple[str, ...]
-    variables: Vars = field(repr=False)
+    variables: InventoryVariables = Field(repr=False, exclude=True)
 
     def allowed(self, operation: Operation) -> bool:
-        return {
-            "read": self.read_allowed,
-            "ping": self.diagnostics_allowed,
-            "packet_capture": self.packet_capture_allowed,
-        }[operation]
+        """Look up the host's effective permission for an operation."""
+        match operation:
+            case "read":
+                return self.read_allowed
+            case "ping":
+                return self.diagnostics_allowed
+            case "packet_capture":
+                return self.packet_capture_allowed
 
-    def view(self) -> dict[str, Any]:
-        return {
-            "inventory_hostname": self.name,
-            "resolved_endpoint": self.endpoint,
-            "eligible": self.eligible,
-            "read_allowed": self.read_allowed,
-            "diagnostics_allowed": self.diagnostics_allowed,
-            "packet_capture_allowed": self.packet_capture_allowed,
-            "ineligibility_reasons": []
+    def view(self) -> HostView:
+        """Project the host into a client-safe inventory record."""
+        return HostView(
+            inventory_hostname=self.name,
+            resolved_endpoint=self.endpoint,
+            eligible=self.eligible,
+            read_allowed=self.read_allowed,
+            diagnostics_allowed=self.diagnostics_allowed,
+            packet_capture_allowed=self.packet_capture_allowed,
+            ineligibility_reasons=[]
             if self.eligible
             else ["host is not explicitly marked as EOS eligible"],
-            "group_memberships": list(self.groups),
-        }
+            group_memberships=list(self.groups),
+        )
 
 
-@dataclass(frozen=True)
-class Inventory:
+class Inventory(BaseModel):
+    model_config = ConfigDict(frozen=True)
     path: Path | None
-    schema: str
+    schema_kind: InventorySchema
     devices: dict[str, Device]
     groups: dict[str, Group]
 
-    def target(self, name: str) -> tuple[str, list[Device]]:
+    def target(self, name: str) -> tuple[TargetType, list[Device]]:
+        """Expand an inventory host or group to its ordered devices."""
         if name in self.devices:
             return "host", [self.devices[name]]
         if name not in self.groups:
             raise AppError("target_not_found", f"Unknown inventory target {name}")
         return "group", [self.devices[host] for host in sorted(self.groups[name].hosts)]
 
-    def view(self, include_ineligible: bool = False) -> dict[str, Any]:
+    def view(self, include_ineligible: bool = False) -> InventoryView:
+        """Build a sanitized view of hosts and groups for clients."""
         groups = []
         for name, group in self.groups.items():
             eligible = sum(self.devices[host].eligible for host in group.hosts)
             groups.append(
-                {
-                    "name": name,
-                    "actionable": eligible > 0,
-                    "eligible_host_count": eligible,
-                    "ineligible_host_count": len(group.hosts) - eligible,
-                    "resolved_hosts": sorted(group.hosts),
-                    "children": sorted(group.children),
-                }
+                GroupView(
+                    name=name,
+                    actionable=eligible > 0,
+                    eligible_host_count=eligible,
+                    ineligible_host_count=len(group.hosts) - eligible,
+                    resolved_hosts=sorted(group.hosts),
+                    children=sorted(group.children),
+                )
             )
-        return {
-            "hosts": [
+        return InventoryView(
+            hosts=[
                 device.view()
                 for device in self.devices.values()
                 if device.eligible or include_ineligible
             ],
-            "groups": groups,
-        }
+            groups=groups,
+        )
 
-    def summary(self) -> dict[str, Any]:
-        return {
-            "path": str(self.path) if self.path is not None else None,
-            "basename": self.path.name if self.path is not None else None,
-            "schemaKind": self.schema,
-            "totalHostCount": len(self.devices),
-            "totalGroupCount": len(self.groups),
-            "eosEligibleHostCount": sum(host.eligible for host in self.devices.values()),
-            "readAllowedHostCount": sum(host.read_allowed for host in self.devices.values()),
-        }
+    def summary(self) -> InventorySummary:
+        """Return source information and host and group totals."""
+        return InventorySummary(
+            path=str(self.path) if self.path is not None else None,
+            basename=self.path.name if self.path is not None else None,
+            schema_kind=self.schema_kind,
+            total_hosts=len(self.devices),
+            total_groups=len(self.groups),
+            eos_eligible_hosts=sum(host.eligible for host in self.devices.values()),
+            read_allowed_hosts=sum(host.read_allowed for host in self.devices.values()),
+        )
 
 
 def mapping(value: object, path: str, code: str) -> Vars:
+    """Read a YAML mapping and validate its key types."""
     if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
         raise AppError(code, f"{path} must be a mapping with string keys", path=path)
     return value
 
 
 def check_keys(variables: Vars, keys: set[str], path: str, code: str) -> None:
+    """Reject unsupported keys in an inventory mapping."""
     unexpected = variables.keys() - keys
     if unexpected:
         raise AppError(
@@ -137,17 +173,20 @@ def check_keys(variables: Vars, keys: set[str], path: str, code: str) -> None:
 
 
 def names(value: object, path: str) -> set[str]:
+    """Read an inventory list of names as a membership set."""
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise AppError("inventory_list_invalid", f"{path} must be a list of strings", path=path)
     return set(value)
 
 
 def safe_name(name: str, path: str) -> None:
+    """Check the allowed characters for a local inventory name."""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
         raise AppError("inventory_name_invalid", f"Invalid inventory name at {path}", path=path)
 
 
 def parse_inventory(path: Path) -> Inventory:
+    """Normalize a canonical or simplified YAML inventory."""
     root = mapping(load_yaml(path, "inventory"), "inventory", "inventory_invalid_root")
     hosts: dict[str, Vars] = {}
     groups: dict[str, Group] = {}
@@ -157,6 +196,7 @@ def parse_inventory(path: Path) -> Inventory:
         visiting: set[int] = set()
 
         def walk(name: str, value: object, *, top: bool = False) -> Vars:
+            """Collect a canonical group, its hosts, and its children."""
             safe_name(name, name)
             node = mapping(value, name, "inventory_group_invalid")
             if id(node) in visiting or (name == "all" and not top):
@@ -226,9 +266,9 @@ def parse_inventory(path: Path) -> Inventory:
                 node, {"hosts", "children", "vars"}, name, "inventory_group_structural_key_invalid"
             )
             groups[name] = Group(
-                mapping(node.get("vars", {}), f"{name}.vars", "inventory_vars_invalid"),
-                names(node.get("hosts", []), f"{name}.hosts"),
-                names(node.get("children", []), f"{name}.children"),
+                variables=mapping(node.get("vars", {}), f"{name}.vars", "inventory_vars_invalid"),
+                hosts=names(node.get("hosts", []), f"{name}.hosts"),
+                children=names(node.get("children", []), f"{name}.children"),
             )
 
     schema = "canonical-ansible-yaml" if canonical else "simplified-yaml"
@@ -237,11 +277,12 @@ def parse_inventory(path: Path) -> Inventory:
 
 def build_inventory(
     path: Path | None,
-    schema: str,
+    schema: InventorySchema,
     global_vars: Vars,
     hosts: dict[str, Vars],
     groups: dict[str, Group],
 ) -> Inventory:
+    """Resolve memberships and inheritance, then calculate device permissions."""
     if collisions := hosts.keys() & (groups.keys() | {"all"}):
         raise AppError(
             "inventory_name_collision", f"Host/group name collision: {sorted(collisions)[0]}"
@@ -294,7 +335,8 @@ def build_inventory(
                     )
                 inherited[key] = value
         inherited.update(hosts[host])
-        ansible, mcp = inherited.get("ansible_network_os"), inherited.get("mcp_platform")
+        variables = InventoryVariables.model_validate(inherited)
+        ansible, mcp = variables.ansible_network_os, variables.mcp_platform
         if (
             ansible is not None
             and mcp is not None
@@ -306,64 +348,61 @@ def build_inventory(
                 path=host,
             )
         eligible = ansible == "eos" or mcp == "arista_eos"
-        read = eligible and inherited.get("mcp_read_allowed", True)
-        diagnostics = read and inherited.get("mcp_diagnostics_allowed", True)
+        read = eligible and variables.mcp_read_allowed
+        diagnostics = read and variables.mcp_diagnostics_allowed
         devices[host] = Device(
-            host,
-            inherited.get("ansible_host", host),
-            eligible,
-            read,
-            diagnostics,
-            diagnostics and inherited.get("mcp_packet_capture_allowed", True),
-            tuple(membership[host]),
-            inherited,
+            name=host,
+            endpoint=variables.ansible_host or host,
+            eligible=eligible,
+            read_allowed=read,
+            diagnostics_allowed=diagnostics,
+            packet_capture_allowed=diagnostics and variables.mcp_packet_capture_allowed,
+            groups=tuple(membership[host]),
+            variables=variables,
         )
     groups["all"] = Group(hosts=set(hosts), children=set(groups) - {"all"})
     return Inventory(
-        path,
-        schema,
-        devices,
-        dict(sorted(groups.items(), key=lambda item: inventory_order(item[0]))),
+        path=path,
+        schema_kind=schema,
+        devices=devices,
+        groups=dict(sorted(groups.items(), key=lambda item: inventory_order(item[0]))),
     )
 
 
 def inventory_order(value: str) -> tuple[str, str, str]:
+    """Supply a case-insensitive sort key with deterministic tie breaking."""
     return value.lower(), value.swapcase(), value
 
 
 def validate_vars(variables: Vars, path: str, canonical: bool) -> None:
-    for key, value in variables.items():
-        label = f"{path}.{key}"
-        if key == "mcp_user" and not canonical:
-            raise AppError(
-                "inventory_var_unsupported", f"{label} requires canonical inventory", path=label
-            )
-        invalid = (
-            (key in BOOLEAN_VARS and type(value) is not bool)
-            or (key in STRING_VARS and (not isinstance(value, str) or not value))
-            or (
-                key == "ansible_httpapi_port"
-                and (
-                    type(value) not in {str, int}
-                    or not str(value).strip().isdecimal()
-                    or not 1 <= int(value) <= 65535
-                )
-            )
+    """Check known variables at one inventory scope."""
+    if not canonical and "mcp_user" in variables:
+        label = f"{path}.mcp_user"
+        raise AppError(
+            "inventory_var_unsupported", f"{label} requires canonical inventory", path=label
         )
-        if invalid:
-            raise AppError("inventory_var_type_invalid", f"Invalid value for {label}", path=label)
+    try:
+        InventoryVariables.model_validate(variables)
+    except ValidationError as error:
+        issue = error.errors(include_input=False, include_context=False, include_url=False)[0]
+        label = f"{path}.{issue['loc'][0]}"
+        raise AppError(
+            "inventory_var_type_invalid", f"Invalid value for {label}", path=label
+        ) from None
 
 
 def connection_host(device: Device, config: Config) -> Host:
+    """Resolve device credentials and construct a Nornir eAPI host."""
     variables, defaults = device.variables, config.default_connection
-    username = variables.get("mcp_user", variables.get("ansible_user", defaults.ansible_user))
+    username = variables.mcp_user or variables.ansible_user or defaults.ansible_user
     if not username:
         raise AppError(
             "connection_username_missing",
             f"Missing effective username for host {device.name}",
             path=device.name,
         )
-    env, password = variables.get("mcp_password_env"), variables.get("ansible_password")
+    env = variables.mcp_password_env
+    password = variables.ansible_password.get_secret_value() if variables.ansible_password else None
     if env and password:
         raise AppError(
             "connection_password_source_invalid",
@@ -391,11 +430,22 @@ def connection_host(device: Device, config: Config) -> Host:
                 f"Password env var {env} for host {device.name} is not set",
                 path=device.name,
             )
-    default_verify = (
-        defaults.mcp_validate_certs if defaults.mcp_validate_certs is not None else True
+    verify = next(
+        value
+        for value in (
+            variables.mcp_validate_certs,
+            variables.ansible_httpapi_validate_certs,
+            defaults.mcp_validate_certs,
+            True,
+        )
+        if value is not None
     )
-    verify = variables.get(
-        "mcp_validate_certs", variables.get("ansible_httpapi_validate_certs", default_verify)
+    options = EapiOptions(
+        verify=verify,
+        ca_file=config.ca_file,
+        version=config.eapi_version,
+        timeout_ms=config.read_timeout_ms,
+        response_limit=config.max_response_size_bytes,
     )
     return Host(
         device.name,
@@ -403,16 +453,6 @@ def connection_host(device: Device, config: Config) -> Host:
         username=username,
         password=password,
         platform="eos",
-        port=int(variables.get("ansible_httpapi_port", defaults.ansible_httpapi_port or 443)),
-        connection_options={
-            CONNECTION_NAME: ConnectionOptions(
-                extras={
-                    "verify": verify,
-                    "ca_file": config.ca_file,
-                    "version": config.eapi_version,
-                    "timeout_ms": config.read_timeout_ms,
-                    "response_limit": config.max_response_size_bytes,
-                }
-            )
-        },
+        port=variables.ansible_httpapi_port or defaults.ansible_httpapi_port or 443,
+        connection_options={CONNECTION_NAME: ConnectionOptions(extras=options.model_dump())},
     )

@@ -27,11 +27,13 @@ def test_netbox_plugin_loads_over_http(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """Verify NetBox token schemes and imported inventory policy."""
     pytest.importorskip("nornir_netbox")
     seen = []
 
     class NetBoxAPI(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
+            """Serve a small NetBox device inventory."""
             request = urlsplit(self.path)
             seen.append((request.path, parse_qs(request.query), self.headers["Authorization"]))
             records = [
@@ -57,6 +59,7 @@ def test_netbox_plugin_loads_over_http(
             self.wfile.write(body)
 
         def log_message(self, format: str, *args: object) -> None:
+            """Keep fixture HTTP traffic out of the test output."""
             pass
 
     with ThreadingHTTPServer(("127.0.0.1", 0), NetBoxAPI) as server:
@@ -106,9 +109,11 @@ inventory:
 def test_infrahub_plugin_uses_current_node_mappings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Reject missing mappings without reusing a previous host's endpoint."""
     plugin = pytest.importorskip("nornir_infrahub.plugins.inventory.infrahub")
 
     def node(name: str, endpoint: str | None, allowed: bool) -> SimpleNamespace:
+        """Build a minimal Infrahub node with the mapped fields."""
         return SimpleNamespace(
             _schema=SimpleNamespace(
                 relationship_names=set(),
@@ -133,10 +138,12 @@ def test_infrahub_plugin_uses_current_node_mappings(
 
     class Client:
         def __init__(self, *, config, address):
+            """Set up the schema lookup for the fixture backend."""
             assert address == "https://infrahub.test"
             self.schema = SimpleNamespace(get=lambda **_: SimpleNamespace(relationship_names=set()))
 
         def filters(self, **filters):
+            """Record the source query and return the fixture nodes."""
             calls.append(filters)
             return records
 
@@ -168,10 +175,11 @@ defaultConnection:
     config = load_config(path)
     inventory = load_inventory(config.inventory)
     runtime = Runtime(config, inventory)
-    assert inventory.schema == "infrahub"
+    assert inventory.schema_kind == "infrahub"
     assert inventory.devices["leaf2"].endpoint == "192.0.2.2"
-    assert runtime.preview("Core switches", "read")["error"]["code"] == "policy_denied"
-    assert runtime.preview("leaf1", "read")["allowed"] is True
+    error_details = runtime.preview("Core switches", "read").error
+    assert error_details is not None and error_details.code == "policy_denied"
+    assert runtime.preview("leaf1", "read").allowed is True
     assert calls[0]["branch"] == "staging"
     assert calls[0]["name__value"] == "leaf"
     assert isinstance(config.inventory, RemoteInventory)
@@ -187,6 +195,7 @@ defaultConnection:
 def test_cli_inventory_override_skips_remote_plugin(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """Verify that an explicit YAML path takes precedence."""
     path = tmp_path / "server.yml"
     path.write_text("inventory: {plugin: NetBoxInventory2}\n", encoding="utf-8")
     local = tmp_path / "local.yml"

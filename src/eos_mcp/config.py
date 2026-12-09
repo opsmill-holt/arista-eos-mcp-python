@@ -14,17 +14,22 @@ NonEmpty = Annotated[str, Field(min_length=1)]
 PrivilegedShow = Literal["show event-monitor"]
 
 
+class ErrorDetails(BaseModel):
+    code: str
+    message: str
+    path: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class AppError(Exception):
     def __init__(self, code: str, message: str, *, path: str | None = None):
+        """Record an application error and its optional configuration path."""
         super().__init__(message)
         self.code = code
         self.path = path
 
-    def as_dict(self) -> dict[str, str]:
-        result = {"code": self.code, "message": str(self)}
-        if self.path is not None:
-            result["path"] = self.path
-        return result
+    def details(self) -> ErrorDetails:
+        """Return the client-visible error details."""
+        return ErrorDetails(code=self.code, message=str(self), path=self.path)
 
 
 class Settings(BaseModel):
@@ -33,6 +38,7 @@ class Settings(BaseModel):
     @field_validator("*", mode="before")
     @classmethod
     def reject_nulls(cls, value: object) -> object:
+        """Reject nulls in explicitly supplied settings."""
         if value is None:
             raise ValueError("Omit optional settings instead of setting them to null")
         return value
@@ -60,6 +66,7 @@ class Diagnostics(Settings):
 
     @model_validator(mode="after")
     def check_limits(self) -> Diagnostics:
+        """Check that related diagnostic limits are consistent."""
         limits = [
             (self.default_ping_count, self.max_ping_count, "defaultPingCount", "maxPingCount"),
             (
@@ -129,6 +136,7 @@ class Diagnostics(Settings):
         return self
 
     def ping_bound_ms(self, count: int) -> int:
+        """Calculate a conservative device execution budget for a ping."""
         return count * (1000 + self.ping_reply_timeout_ms) + 1000
 
 
@@ -148,6 +156,7 @@ class RemoteInventory(Settings):
 
     @property
     def source(self) -> Literal["netbox", "infrahub"]:
+        """Return the short name of the configured inventory source."""
         return "netbox" if self.plugin == "NetBoxInventory2" else "infrahub"
 
 
@@ -173,6 +182,7 @@ class Config(Settings):
 
     @model_validator(mode="after")
     def check_diagnostic_concurrency(self) -> Config:
+        """Keep the diagnostic share within the device connection limit."""
         if len(set(self.privileged_show_commands)) != len(self.privileged_show_commands):
             raise ValueError("Duplicate privileged show commands are not allowed")
         if self.diagnostics.device_concurrency > self.device_concurrency:
@@ -181,6 +191,7 @@ class Config(Settings):
 
 
 def load_yaml(path: Path, label: str) -> object:
+    """Read a YAML file without exposing raw input in validation errors."""
     try:
         # The safe loader rejects duplicate mapping keys and does not construct Python objects.
         yaml = YAML(typ="safe", pure=True)
@@ -197,6 +208,7 @@ def load_yaml(path: Path, label: str) -> object:
 def load_config(
     path: Path | None, inventory: Path | None = None, actor: str | None = None
 ) -> Config:
+    """Load server settings and resolve CLI overrides and relative paths."""
     raw = load_yaml(path, "config") if path else {}
     try:
         config = Config.model_validate(raw)
