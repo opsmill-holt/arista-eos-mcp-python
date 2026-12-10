@@ -150,14 +150,20 @@ class DefaultConnection(Settings):
 
 
 class RemoteInventory(Settings):
-    plugin: Literal["NetBoxInventory2", "InfrahubInventory"]
+    plugin: Literal["NetBoxInventory2", "InfrahubInventory", "NautobotInventory"]
     options: dict[str, Any] = Field(default_factory=dict, repr=False)
     token_env: NonEmpty | None = None
 
     @property
-    def source(self) -> Literal["netbox", "infrahub"]:
+    def source(self) -> Literal["netbox", "infrahub", "nautobot"]:
         """Return the short name of the configured inventory source."""
-        return "netbox" if self.plugin == "NetBoxInventory2" else "infrahub"
+        match self.plugin:
+            case "NetBoxInventory2":
+                return "netbox"
+            case "InfrahubInventory":
+                return "infrahub"
+            case "NautobotInventory":
+                return "nautobot"
 
 
 class Config(Settings):
@@ -227,7 +233,7 @@ def load_config(
         config.inventory = str(inventory.resolve())
     elif isinstance(config.inventory, str):
         config.inventory = str((root / config.inventory).resolve())
-    elif config.inventory is not None:
+    elif config.inventory is not None and config.inventory.source != "nautobot":
         options = config.inventory.options
         group_file = "groups.yaml" if config.inventory.source == "netbox" else "group.yaml"
         for field, default in (("defaults_file", "defaults.yaml"), ("group_file", group_file)):

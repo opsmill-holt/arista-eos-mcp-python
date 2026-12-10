@@ -198,6 +198,125 @@ defaultConnection:
     assert "leaf2" in str(error.value)
 
 
+def test_nautobot_plugin_loads_over_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fetch native Nautobot hosts and keep API errors off MCP stdout."""
+    pytest.importorskip("nornir_nautobot")
+    seen = []
+    token = "private-test-nautobot-token"
+
+    class NautobotAPI(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            """Serve device records or reject an invalid inventory filter."""
+            url = urlsplit(self.path)
+            query = parse_qs(url.query)
+            seen.append((url.path, query, self.headers["Authorization"]))
+            status, payload = (
+                (400, {"detail": token})
+                if query.get("status") == ["invalid"]
+                else (
+                    200,
+                    {
+                        "count": 2,
+                        "next": None,
+                        "previous": None,
+                        "results": [
+                            {
+                                "id": "1",
+                                "name": "leaf1",
+                                "primary_ip4": {"address": "192.0.2.1/24"},
+                                "primary_ip6": None,
+                                "platform": {"network_driver": "arista_eos"},
+                                "custom_fields": {
+                                    "mcp_diagnostics_allowed": False,
+                                    "mcp_read_allowed": None,
+                                },
+                            },
+                            {
+                                "id": "2",
+                                "name": "router",
+                                "primary_ip4": None,
+                                "primary_ip6": {"address": "2001:db8::2/64"},
+                                "platform": {"network_driver": "ios"},
+                                "custom_fields": {},
+                            },
+                        ],
+                    },
+                )
+            )
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            """Keep fixture HTTP traffic out of the test output."""
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), NautobotAPI) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            monkeypatch.setenv("NAUTOBOT_URL", f"http://127.0.0.1:{server.server_port}")
+            monkeypatch.setenv("NAUTOBOT_TOKEN", token)
+            monkeypatch.setenv("TEST_NAUTOBOT_TOKEN", token)
+            monkeypatch.setenv("EOS_MCP_TEST_PASSWORD", "private-test-device-pass")
+            path = tmp_path / "server.yml"
+            path.write_text(
+                """\
+inventory:
+  plugin: NautobotInventory
+  options:
+    filter_parameters:
+      status: Active
+defaultConnection:
+  ansibleUser: lab
+  mcpPasswordEnv: EOS_MCP_TEST_PASSWORD
+""",
+                encoding="utf-8",
+            )
+            config = load_config(path)
+            assert isinstance(config.inventory, RemoteInventory)
+            inventory = load_inventory(config.inventory)
+            runtime = Runtime(config, inventory)
+            assert inventory.schema_kind == "nautobot"
+            assert runtime.nornir.inventory is inventory.native
+            assert "nautobot" in runtime.info().capabilities.supported_inventory_schemas
+            leaf = inventory.native.hosts["leaf1"]
+            assert "pynautobot_object" in leaf.data
+            assert leaf.get_connection_parameters(CONNECTION_NAME).hostname == "192.0.2.1"
+            assert runtime.preview("leaf1", "read").allowed
+            assert not runtime.preview("leaf1", "ping").allowed
+            router = device_policy(inventory.native.hosts["router"])
+            assert router.endpoint == "2001:db8::2"
+            assert not router.eligible
+            assert seen[0] == (
+                "/api/dcim/devices/",
+                {"depth": ["1"], "status": ["Active"]},
+                f"Token {token}",
+            )
+
+            monkeypatch.delenv("NAUTOBOT_TOKEN")
+            rejected = RemoteInventory.model_validate(
+                {
+                    "plugin": "NautobotInventory",
+                    "tokenEnv": "TEST_NAUTOBOT_TOKEN",
+                    "options": {"filter_parameters": {"status": "invalid"}},
+                }
+            )
+            with pytest.raises(AppError) as error:
+                load_inventory(rejected)
+            assert error.value.code == "inventory_source_load_failed"
+            assert token not in str(error.value)
+            assert capsys.readouterr().out == ""
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def test_cli_inventory_override_skips_remote_plugin(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

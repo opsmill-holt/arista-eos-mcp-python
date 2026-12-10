@@ -10,7 +10,9 @@ from .config import Diagnostics, ErrorDetails, PrivilegedShow
 type Operation = Literal["read", "ping", "packet_capture"]
 type DiagnosticKind = Literal["ping", "packet_capture"]
 type TargetType = Literal["host", "group"]
-type InventorySchema = Literal["canonical-ansible-yaml", "simplified-yaml", "netbox", "infrahub"]
+type InventorySchema = Literal[
+    "canonical-ansible-yaml", "simplified-yaml", "netbox", "infrahub", "nautobot"
+]
 type Severity = Literal[
     "emergencies",
     "alerts",
@@ -258,6 +260,7 @@ class ServerCapabilities(BaseModel):
         "simplified-yaml",
         "netbox",
         "infrahub",
+        "nautobot",
     )
     output_modes: tuple[OutputMode, ...] = ("auto", "json", "text")
     eapi_version: Literal["latest", 1]

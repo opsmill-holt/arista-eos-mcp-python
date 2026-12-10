@@ -33,7 +33,7 @@ all:
 
 Set `EOS_MCP_PASSWORD` in the server process environment. HTTPS certificate verification is enabled by default. For a private trust root, set `caFile` in the server YAML. The server resolves paths in that file relative to the file's location. An explicit `--inventory` path overrides the file's `inventory` setting.
 
-Use the optional Nornir plugins to load inventory from [NetBox or Infrahub](docs/inventory-sources.md).
+Use the optional Nornir plugins to load inventory from [NetBox, Infrahub, or Nautobot](docs/inventory-sources.md).
 
 ## Run locally with `uvx`
 
@@ -55,7 +55,7 @@ uvx --python 3.14 --env-file /path/to/eos-mcp.env \
   eos-mcp-server --inventory /path/to/inventory.yml
 ```
 
-Serving over stdio is the default. The process waits for an MCP client on stdin. For a server YAML file, replace `--inventory /path/to/inventory.yml` with `--config /path/to/server.yml`. For NetBox or Infrahub, quote the checkout path with the extra in the `--from` argument, for example `"/path/to/arista-eos-mcp[netbox]"`, and add the source token to the credentials file. [Remote inventory configuration](docs/inventory-sources.md)
+Serving over stdio is the default. The process waits for an MCP client on stdin. For a server YAML file, replace `--inventory /path/to/inventory.yml` with `--config /path/to/server.yml`. For a remote inventory, quote the checkout path with the source extra in the `--from` argument, for example `"/path/to/arista-eos-mcp[nautobot]"`, and add the source token to the credentials file. [Remote inventory configuration](docs/inventory-sources.md)
 
 To run a committed version without a local checkout, set `--from` to `"git+https://github.com/opsmill-holt/arista-eos-mcp.git@COMMIT_SHA"` and replace `COMMIT_SHA` with the commit you want. uvx uses your Git credentials if the repository requires authentication.
 

@@ -19,6 +19,11 @@ from .config import AppError, RemoteInventory
 from .inventory import EosInventory, InventoryVariables, Vars, parse_inventory, prepare_inventory
 
 PLUGIN_GROUP = "nornir.plugins.inventory"
+TOKEN_OPTIONS = {
+    "netbox": ("nb_token", "NB_TOKEN"),
+    "infrahub": ("token", "INFRAHUB_API_TOKEN"),
+    "nautobot": ("nautobot_token", "NAUTOBOT_TOKEN"),
+}
 EOS_PLATFORMS = {"eos", "arista_eos", "arista-eos", "arista eos", "ceos", "veos"}
 INVENTORY_KEYS = InventoryVariables.model_fields.keys()
 NATIVE_KEYS = {
@@ -70,9 +75,7 @@ async def load_remote_inventory(source: RemoteInventory) -> EosInventory:
         raise AppError("inventory_plugin_unavailable", message)
 
     options = deepcopy(source.options)
-    token_key, default_env = (
-        ("nb_token", "NB_TOKEN") if source.source == "netbox" else ("token", "INFRAHUB_API_TOKEN")
-    )
+    token_key, default_env = TOKEN_OPTIONS[source.source]
     if source.token_env is not None or not options.get(token_key):
         env = source.token_env or default_env
         if not (token := os.environ.get(env)):
@@ -90,12 +93,20 @@ async def load_remote_inventory(source: RemoteInventory) -> EosInventory:
             if not isinstance(url, str):
                 raise AppError("config_schema_invalid", "inventory.options.nb_url must be a URL")
             options["nb_url"] = url.rstrip("/")
+    elif source.source == "nautobot":
+        # The plugin requires the argument even when it reads NAUTOBOT_URL.
+        options.setdefault("nautobot_url", None)
 
     try:
         plugin_name = source.plugin
         if source.source == "netbox":
             plugin_name = "EOSMCPNetBoxInventory"
             InventoryPluginRegister.register(plugin_name, NetBoxSource)
+        elif source.source == "nautobot":
+            from .nautobot_inventory import NautobotSource
+
+            plugin_name = "EOSMCPNautobotInventory"
+            InventoryPluginRegister.register(plugin_name, NautobotSource)
         else:
             InventoryPluginRegister.register(plugin_name, installed[0].load())
         config = NornirConfig(inventory=InventoryConfig(plugin=plugin_name, options=options))
