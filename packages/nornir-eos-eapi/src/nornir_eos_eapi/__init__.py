@@ -115,7 +115,12 @@ class EapiConnection:
                 scheme="https", host=hostname.strip("[]"), port=port or 443, path="/command-api"
             )
             self.client = httpx.AsyncClient(
-                auth=(username, password), verify=context, trust_env=False
+                auth=(username, password),
+                verify=context,
+                trust_env=False,
+                limits=httpx.Limits(
+                    max_connections=100, max_keepalive_connections=20, keepalive_expiry=60.0
+                ),
             )
         except (ValueError, OSError, httpx.InvalidURL) as error:
             raise EapiError("connection_invalid", "Invalid EOS endpoint or CA bundle") from error
